@@ -114,7 +114,16 @@ age = (datetime.now(timezone.utc) - datetime.fromisoformat(st["updated"])).total
 state = st.get("state", "?")
 colour = {"tracking": G, "alert": Y}.get(state, "")
 print(f"State:         {colour}{B}{state.upper()}{X}   (updated {int(age)}s ago{', STALE' if age > 60 else ''})")
-print(f"Mode:          {st.get('mode')}  on {st.get('frequency_mhz')} MHz")
+plan = st.get("planned_frequencies_mhz") or [st.get("frequency_mhz")]
+plan_txt = (f"{plan[0]} MHz, then {plan[1]} MHz from halfway" if len(plan) > 1 else f"{plan[0]} MHz")
+if state in ("tracking", "processing"):
+    print(f"Radio:         {G}{B}{st.get('frequency_mhz')} MHz (ISS){X}   mode {st.get('mode')}")
+elif readsb == "active":
+    print(f"Radio:         1090 MHz (aircraft)")
+else:
+    print(f"Radio:         idle (aircraft receiver {readsb})")
+if state != "tracking":
+    print(f"Next pass on:  {plan_txt}   mode {st.get('mode')}")
 print(f"ISS now:       {st.get('iss_direction')}  elevation {st.get('iss_elevation_deg')}°  "
       f"{st.get('iss_distance_km')} km away")
 print(f"Orbit data:    {st.get('tle_age_days')} days old")

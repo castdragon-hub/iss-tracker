@@ -22,7 +22,25 @@ Everything is receive only. No license is needed to listen.
 
 ## Install
 
-Choose one of two methods.
+### One line (recommended)
+
+On a Raspberry Pi running Raspberry Pi OS, connected to the internet, logged in as your normal user:
+
+```
+curl -sSL https://raw.githubusercontent.com/castdragon-hub/iss-tracker/main/install.sh | bash
+```
+
+It asks for your location (and, optionally, a [WDG Wars](#wdg-wars-aircraft-uploads) API key), then installs
+everything: packages, the tracker in `~/iss_tracker`, readsb with its live plane map, the sudoers lines for the
+beacon and ADS-B, the `iss` command and the service. Plug in the RTL-SDR and it's running.
+
+- **Update:** run the same line again. It keeps `config.json`, the WDG Wars queue and all logs, and adds any new
+  settings.
+- **No keyboard** (scripted install): give the answers as variables, e.g.
+  `curl -sSL .../install.sh | ISS_LAT=35.9 ISS_LON=-80.0 ISS_ELEV=280 ISS_ADSB=yes bash`
+  (also `WDGWARS_KEY`, `ISS_DIR`, `ISS_BRANCH`).
+
+The two methods below do the same by hand.
 
 ### A. On a Pi you can log into
 
@@ -280,6 +298,7 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 
 | File | What it is |
 |---|---|
+| `install.sh` | One-line installer and updater |
 | `iss_tracker.py` | The tracker |
 | `config.example.json` | Settings template; copy to `config.json` (git ignores `config.json`) |
 | `iss-tracker.service` | systemd unit |

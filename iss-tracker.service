@@ -1,0 +1,14 @@
+[Unit]
+Description=ISS pass tracker for Ward Drive
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/iss_tracker
+ExecStart=/usr/bin/python3 /home/pi/iss_tracker/iss_tracker.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

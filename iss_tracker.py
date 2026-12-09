@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""
+ISS pass tracker + logger for the Ward Drive rig (Raspberry Pi 5 + RTL-SDR).
+
+What it does:
+  * Predicts ISS passes over your location, offline, from cached orbit data (TLE).
+  * Refreshes the TLE from CelesTrak whenever the Pi is online (keeps the old one if not).
+  * A few minutes before a pass: beeps and marks the status as "alert".
+  * When the ISS rises: frees the RTL-SDR (optional hook), tunes it automatically
+    and, depending on the mode, plays / records / decodes what it hears:
+        aprs_*  -> 145.825 / 437.825 MHz, decodes APRS packets with Direwolf (with Doppler
+                   correction), logs them to CSV
+        sstv    -> 145.800 MHz, records the pass and decodes slow-scan pictures afterwards
+        voice   -> 145.800 MHz, plays the audio (and records it)
+  * When the ISS sets: stops, hands the RTL-SDR back, and bundles the pass into
+    passes/<UTC time>.zip  (packet log, pictures, recording, summary).
+  * Between passes: logs aircraft from readsb (ADS-B, 1090 MHz).
+  * Writes a live status file (JSON) that the Ward Drive screen can read, and advertises
+    the same status over Bluetooth LE as "WD-ISS" for Crow hubs (github.com/castdragon-hub/the-murder).
+
+See README.md for setup.
+
+Needs on the Pi:
+  sudo apt install rtl-sdr alsa-utils sox direwolf python3-pip
+  pip install skyfield sstv --break-system-packages
+"""
+
+import csv
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import wave
+from datetime import datetime, timedelta, timezone
+
+from skyfield.api import EarthSatellite, load, wgs84
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+TLE_PATH = os.path.join(HERE, "iss.tle")
+BEEP_PATH = os.path.join(HERE, "beep.wav")
+DIREWOLF_CONF = os.path.join(HERE, "direwolf-sdr.conf")
+ISS_NORAD_ID = 25544
+TLE_URL = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={ISS_NORAD_ID}&FORMAT=tle"
+
+# Each mode lists the frequencies it uses. aprs_both listens to the first for the first half
+# of the pass and the second for the rest (one RTL-SDR can only sit on one of them at a time).
+MODE_FREQS = {
+    "aprs_uhf": [437.825],            # ISS APRS while the VHF radio is out of service
+    "aprs_vhf": [145.825],            # ISS APRS normal frequency
+    "aprs_both": [437.825, 145.825],
+    "aprs_auto": None,                # looks up which APRS frequency is active before each pass
+    "sstv": [145.800],
+    "voice": [145.800],
+}
+ISS_CALLS = ("RS0ISS", "ARISS", "NA1SS")   # names the ISS digipeater shows up as
+
+APRS_FREQ_CACHE = os.path.join(HERE, "aprs_freqs.json")
+APRS_FALLBACK = [437.825, 145.825]
+SATNOGS_URL = (f"https://db.satnogs.org/api/transmitters/"
+               f"?satellite__norad_cat_id={ISS_NORAD_ID}&format=json")
+
+# Direwolf prints received packets like:  [0.4] W1ABC-7>APRS,RS0ISS*,WIDE2-1:=3555.34N/08000.32W...
+PACKET_RE = re.compile(r"^\[[^\]]*\]\s+([A-Z0-9-]+)>([^:]+):(.*)$")
+
+ts = load.timescale()
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(msg):
+    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        example = os.path.join(HERE, "config.example.json")
+        if os.path.exists(example):
+            shutil.copy(example, CONFIG_PATH)
+            sys.exit(f"Created {CONFIG_PATH} from config.example.json. "
+                     "Set your latitude and longitude in it, then start again.")
+        sys.exit(f"{CONFIG_PATH} not found (copy config.example.json to config.json).")
+    with open(CONFIG_PATH) as f:
+        return json.load(f)
+
+
+def write_status(cfg, data):
+    """Atomic write so the screen never reads a half-written file."""
+    path = cfg["status_file"]
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def make_beep():
+    """Create a short two-tone beep WAV once, so no extra sound files are needed."""
+    if os.path.exists(BEEP_PATH):
+        return
+    rate = 22050
+    frames = bytearray()
+    for freq, dur in ((880, 0.25), (0, 0.1), (1320, 0.35)):
+        for i in range(int(rate * dur)):
+            v = int(12000 * math.sin(2 * math.pi * freq * i / rate)) if freq else 0
+            frames += struct.pack("<h", v)
+    with wave.open(BEEP_PATH, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+
+
+def make_direwolf_conf():
+    """Direwolf settings for reading audio from rtl_fm (receive only, nothing transmits)."""
+    if not os.path.exists(DIREWOLF_CONF):
+        with open(DIREWOLF_CONF, "w") as f:
+            f.write("ADEVICE null null\nCHANNEL 0\nMODEM 1200\n")
+
+
+def beep(times=3):
+    for _ in range(times):
+        subprocess.run(["aplay", "-q", BEEP_PATH], check=False)
+        time.sleep(0.3)
+
+
+def run_hook(cmd, label):
+    if cmd:
+        log(f"{label}: {cmd}")
+        subprocess.run(cmd, shell=True, check=False)
+
+
+# ---------------------------------------------------------------- orbit data
+
+def tle_age_hours():
+    if not os.path.exists(TLE_PATH):
+        return None
+    return (time.time() - os.path.getmtime(TLE_PATH)) / 3600
+
+
+def refresh_tle(max_age_hours):
+    """Download fresh orbit data if ours is old. Silently keep the old copy if offline."""
+    age = tle_age_hours()
+    if age is not None and age < max_age_hours:
+        return
+    try:
+        with urllib.request.urlopen(TLE_URL, timeout=15) as r:
+            text = r.read().decode().strip()
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        if len(lines) >= 3 and lines[1].startswith("1 ") and lines[2].startswith("2 "):
+            with open(TLE_PATH, "w") as f:
+                f.write("\n".join(lines[:3]) + "\n")
+            log("Orbit data refreshed from CelesTrak.")
+        else:
+            log("Got unexpected orbit data; keeping the old copy.")
+    except Exception as e:
+        if age is None:
+            log(f"No orbit data yet and can't download it ({e}). Connect to the internet once.")
+        else:
+            log(f"Offline; using orbit data that is {age / 24:.1f} days old.")
+
+
+def lookup_aprs_frequencies():
+    """
+    Ask SatNOGS DB (the open satellite transmitter database, which tracks ARISS changes)
+    which ISS APRS transmitters are active right now. Saves the answer so it still works offline.
+    Returns a list of MHz values, active ones first.
+    """
+    try:
+        req = urllib.request.Request(SATNOGS_URL, headers={"User-Agent": "WardDrive-ISS-tracker"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            transmitters = json.load(r)
+        found = []
+        for t in transmitters:
+            hz = t.get("downlink_low") or 0
+            mhz = round(hz / 1e6, 3)
+            is_aprs = "APRS" in (t.get("description") or "").upper() or "AFSK" in (t.get("mode") or "").upper()
+            in_band = 144 <= mhz <= 146 or 435 <= mhz <= 438
+            if is_aprs and in_band and t.get("status") == "active" and t.get("alive", True):
+                if mhz not in found:
+                    found.append(mhz)
+        if found:
+            with open(APRS_FREQ_CACHE, "w") as f:
+                json.dump({"checked_utc": utcnow().isoformat(), "frequencies_mhz": found}, f)
+            log(f"Active ISS APRS frequency: {', '.join(f'{x} MHz' for x in found)} (from SatNOGS)")
+            return found
+        log("SatNOGS lists no active ISS APRS transmitter; using last known/fallback.")
+    except Exception as e:
+        log(f"Couldn't check the active APRS frequency ({e}); using last known/fallback.")
+    try:
+        with open(APRS_FREQ_CACHE) as f:
+            return json.load(f)["frequencies_mhz"]
+    except Exception:
+        return list(APRS_FALLBACK)
+
+
+def load_satellite():
+    with open(TLE_PATH) as f:
+        name, l1, l2 = [l.strip() for l in f.readlines()[:3]]
+    return EarthSatellite(l1, l2, name, ts)
+
+
+def next_pass(sat, here, min_el):
+    """Return the next full pass as dict(rise, peak, set, max_el), all UTC datetimes."""
+    t0 = ts.now()
+    t1 = ts.utc(t0.utc_datetime() + timedelta(days=2))
+    times, events = sat.find_events(here, t0, t1, altitude_degrees=min_el)
+    rise = peak = None
+    max_el = 0.0
+    for t, e in zip(times, events):
+        if e == 0:
+            rise, peak, max_el = t, None, 0.0
+        elif e == 1:
+            alt, _, _ = (sat - here).at(t).altaz()
+            if alt.degrees > max_el:
+                max_el, peak = alt.degrees, t
+        elif e == 2:
+            if rise is None:          # we're already mid-pass
+                rise = t0
+            return {
+                "rise": rise.utc_datetime(),
+                "peak": (peak if peak is not None else t).utc_datetime(),
+                "set": t.utc_datetime(),
+                "max_el": round(max_el, 1),
+            }
+    return None
+
+
+def look_angles(sat, here):
+    alt, az, dist = (sat - here).at(ts.now()).altaz()
+    return round(alt.degrees, 1), round(az.degrees, 1), round(dist.km)
+
+
+def doppler_offset_hz(sat, here, freq_mhz):
+    """How far the ISS signal is shifted right now (Hz). Positive = arrives higher."""
+    now = ts.now()
+    later = ts.tt_jd(now.tt + 1 / 86400)          # one second later
+    d1 = (sat - here).at(now).distance().km
+    d2 = (sat - here).at(later).distance().km
+    range_rate = d2 - d1                           # km/s, positive = moving away
+    return -freq_mhz * 1e6 * range_rate / 299792.458
+
+
+def compass(az):
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    return dirs[int((az + 22.5) // 45) % 8]
+
+
+# ---------------------------------------------------------------- radio + logging
+
+class PassSession:
+    """One ISS pass: runs the radio in the chosen mode and collects everything into a folder."""
+
+    def __init__(self, cfg, sat, here, p, freqs):
+        self.cfg = cfg
+        self.sat = sat
+        self.here = here
+        self.p = p
+        self.mode = cfg["mode"]
+        self.freqs = freqs
+        self.freq = self.freqs[0]
+        self.is_aprs = self.mode.startswith("aprs")
+        self.proc = None
+        self.reader = None
+        self.packets = 0
+        self.iss_packets = 0
+        self.lock = threading.Lock()
+        stamp = p["rise"].strftime("%Y%m%d_%H%MZ")
+        self.dir = os.path.join(cfg["passes_dir"], f"ISS_{stamp}_{self.mode}")
+        os.makedirs(self.dir, exist_ok=True)
+        self.csv_path = os.path.join(self.dir, "packets.csv")
+        self.offset_hz = 0            # Doppler correction currently applied
+        self.segment = 0
+        self.wav = None
+
+    # -- radio
+
+    def switch_to_next_frequency(self):
+        """Used by aprs_both halfway through the pass."""
+        i = self.freqs.index(self.freq)
+        if i + 1 < len(self.freqs):
+            self.stop()
+            self.freq = self.freqs[i + 1]
+            self.offset_hz = 0        # recalculated for the new band on the next tick
+            self.start()
+
+    def retune(self, offset_hz):
+        """Doppler correction: restart the receiver a little higher/lower (about a 1 s gap)."""
+        self.stop()
+        self.offset_hz = offset_hz
+        self.start()
+
+    def start(self):
+        r = self.cfg["radio"]
+        dev, gain, sq = r["device_index"], r["gain"], r["squelch"]
+        tune_hz = int(round(self.freq * 1e6 + self.offset_hz))
+        if self.is_aprs:
+            make_direwolf_conf()
+            # UHF has ~3x the Doppler shift (about +/-10 kHz), so listen wider there.
+            rate = 48000 if self.freq > 300 else 24000
+            self.segment += 1
+            self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz_{self.segment:02d}.wav")
+            cmd = (
+                f"rtl_fm -d {dev} -f {tune_hz} -M fm -s {rate} -g {gain} -l 0 -E dc - "
+                f"| tee >(sox -q -t raw -r {rate} -e signed -b 16 -c 1 - '{self.wav}') "
+                f"| direwolf -c '{DIREWOLF_CONF}' -r {rate} -t 0 -q hd -"
+            )
+            self._open_csv()
+            self.proc = subprocess.Popen(["bash", "-c", cmd], start_new_session=True,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, bufsize=1)
+            self.reader = threading.Thread(target=self._read_packets, daemon=True)
+            self.reader.start()
+        else:
+            if not self.wav:   # SSTV/voice: one continuous recording, no retuning
+                self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz.wav")
+            play = "| aplay -q -r 48000 -f S16_LE -t raw -c 1" if r.get("play_audio", True) else "> /dev/null"
+            cmd = (
+                f"rtl_fm -d {dev} -f {tune_hz} -M fm -s {r['sample_rate']} -r 48k "
+                f"-g {gain} -l {sq if self.mode == 'voice' else 0} -E deemp - "
+                f"| tee >(sox -q -t raw -r 48000 -e signed -b 16 -c 1 - '{self.wav}') {play}"
+            )
+            self.proc = subprocess.Popen(["bash", "-c", cmd], start_new_session=True)
+        log(f"Tuned RTL-SDR to {tune_hz / 1e6:.4f} MHz ({self.mode}, Doppler {self.offset_hz:+.0f} Hz)")
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
+        if not self.proc:
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGINT)   # SIGINT lets sox finish the WAV header
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+        self.proc = None
+        if self.reader:
+            self.reader.join(timeout=3)
+        log("Radio stopped")
+
+    # -- APRS packet log
+
+    def _open_csv(self):
+        new = not os.path.exists(self.csv_path)
+        self.csv_file = open(self.csv_path, "a", newline="")
+        self.csv = csv.writer(self.csv_file)
+        if new:
+            self.csv.writerow([
+                "utc_time", "frequency_mhz", "from_call", "path", "via_iss",
+                "iss_elevation_deg", "iss_azimuth_deg", "iss_distance_km", "doppler_correction_hz",
+                "receiver_lat", "receiver_lon", "payload",
+            ])
+
+    def _read_packets(self):
+        for line in self.proc.stdout:
+            m = PACKET_RE.match(line.strip())
+            if not m:
+                continue
+            src, path, payload = m.groups()
+            via_iss = any(c in path.upper() for c in ISS_CALLS) or src.upper().startswith(ISS_CALLS)
+            el, az, km = look_angles(self.sat, self.here)
+            with self.lock:
+                self.packets += 1
+                if via_iss:
+                    self.iss_packets += 1
+                self.csv.writerow([
+                    utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), self.freq, src, path,
+                    "yes" if via_iss else "no", el, az, km, round(self.offset_hz),
+                    self.cfg["latitude"], self.cfg["longitude"], payload,
+                ])
+                self.csv_file.flush()
+            log(f"{'ISS ' if via_iss else ''}packet: {src}>{path}")
+        if hasattr(self, "csv_file"):
+            self.csv_file.close()
+
+    # -- after the pass
+
+    def decode_sstv(self):
+        """Turn the recording into pictures. Needs the 'sstv' Python package."""
+        if not os.path.exists(self.wav) or os.path.getsize(self.wav) < 100_000:
+            return []
+        exe = shutil.which("sstv")
+        if not exe:
+            log("SSTV decoder not installed (pip install sstv); keeping the recording only.")
+            return []
+        out = os.path.join(self.dir, "sstv_image.png")
+        log("Decoding SSTV picture...")
+        try:
+            subprocess.run([exe, "-d", self.wav, "-o", out], timeout=900, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            log("SSTV decode took too long; skipped.")
+        return [os.path.basename(f) for f in glob.glob(os.path.join(self.dir, "*.png"))]
+
+    def finish(self):
+        images = self.decode_sstv() if self.mode == "sstv" else []
+        p = self.p
+        summary = {
+            "object": "ISS (ZARYA), NORAD 25544",
+            "mode": self.mode,
+            "frequencies_mhz": self.freqs,
+            "pass_start_utc": p["rise"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "pass_end_utc": p["set"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "max_elevation_deg": p["max_el"],
+            "receiver": {
+                "lat": self.cfg["latitude"],
+                "lon": self.cfg["longitude"],
+                "elevation_m": self.cfg.get("elevation_m", 0),
+                "hardware": "Raspberry Pi 5 + RTL-SDR (receive only)",
+            },
+            "operator": self.cfg.get("operator", ""),
+            "packets_decoded": self.packets,
+            "packets_via_iss": self.iss_packets,
+            "sstv_images": images,
+            "recordings": sorted(os.path.basename(f) for f in glob.glob(os.path.join(self.dir, "recording_*.wav"))),
+            "orbit_data_age_days": round((tle_age_hours() or 0) / 24, 1),
+        }
+        with open(os.path.join(self.dir, "summary.json"), "w") as f:
+            json.dump(summary, f, indent=2)
+        # Drop an empty APRS log so the bundle isn't confusing.
+        if self.is_aprs and self.packets == 0:
+            log("No packets heard this pass.")
+        if not self.cfg.get("keep_recordings", True) and (self.is_aprs or images):
+            for f in glob.glob(os.path.join(self.dir, "recording_*.wav")):
+                os.remove(f)
+            summary["recordings"] = []
+            with open(os.path.join(self.dir, "summary.json"), "w") as f:
+                json.dump(summary, f, indent=2)
+        bundle = shutil.make_archive(self.dir, "zip", self.dir)
+        log(f"Pass saved: {bundle}  ({self.iss_packets} ISS packets, {len(images)} images)")
+        return summary
+
+
+# ---------------------------------------------------------------- aircraft (ADS-B) between passes
+
+class AircraftLogger:
+    """
+    Between ISS passes the RTL-SDR listens to aircraft on 1090 MHz (ADS-B) using readsb,
+    which runs as its own service. The tracker stops that service just before a pass, starts it
+    again afterwards, and copies what readsb hears into a daily CSV log.
+    """
+
+    def __init__(self, cfg):
+        a = cfg.get("adsb", {})
+        self.enabled = a.get("enabled", False)
+        self.service = a.get("service", "readsb")
+        self.json_path = a.get("aircraft_json", "/run/readsb/aircraft.json")
+        self.log_every = a.get("log_interval_seconds", 60)
+        self.log_dir = a.get("log_dir", "aircraft")
+        if not os.path.isabs(self.log_dir):
+            self.log_dir = os.path.join(HERE, self.log_dir)
+        self.cfg = cfg
+        self.last_logged = {}       # hex -> time last written
+        self.seen_today = set()
+        self.day = None
+        self.count_now = 0
+        self.prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+        if self.enabled:
+            os.makedirs(self.log_dir, exist_ok=True)
+
+    def _systemctl(self, action):
+        if not self.enabled:
+            return
+        r = subprocess.run(self.prefix + ["systemctl", action, self.service],
+                           capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            log(f"Couldn't {action} {self.service}: {r.stderr.strip() or r.stdout.strip()}")
+        else:
+            log(f"Aircraft receiver {action}ed")
+
+    def pause(self):
+        """Free the RTL-SDR for the ISS."""
+        self._systemctl("stop")
+        self.count_now = 0
+        time.sleep(2)
+
+    def resume(self):
+        self._systemctl("start")
+
+    def poll(self):
+        """Read readsb's aircraft list and log each aircraft at most once per log_every seconds."""
+        if not self.enabled:
+            return
+        try:
+            with open(self.json_path) as f:
+                data = json.load(f)
+        except Exception:
+            self.count_now = 0
+            return
+        now = utcnow()
+        if self.day != now.date():
+            self.day, self.seen_today = now.date(), set()
+        path = os.path.join(self.log_dir, f"aircraft_{now:%Y-%m-%d}.csv")
+        new_file = not os.path.exists(path)
+        rows = []
+        current = 0
+        for ac in data.get("aircraft", []):
+            if ac.get("seen", 99) > 30:          # stale entry
+                continue
+            current += 1
+            hex_id = ac.get("hex", "").strip()
+            if not hex_id or time.time() - self.last_logged.get(hex_id, 0) < self.log_every:
+                continue
+            self.last_logged[hex_id] = time.time()
+            self.seen_today.add(hex_id)
+            alt = ac.get("alt_baro", ac.get("altitude", ""))
+            rows.append([
+                now.strftime("%Y-%m-%dT%H:%M:%SZ"), hex_id, (ac.get("flight") or "").strip(),
+                ac.get("lat", ""), ac.get("lon", ""), alt, ac.get("gs", ac.get("speed", "")),
+                ac.get("track", ""), ac.get("squawk", ""), ac.get("rssi", ""),
+                self.cfg["latitude"], self.cfg["longitude"],
+            ])
+        self.count_now = current
+        if rows:
+            with open(path, "a", newline="") as f:
+                w = csv.writer(f)
+                if new_file:
+                    w.writerow(["utc_time", "icao_hex", "callsign", "lat", "lon", "altitude_ft",
+                                "ground_speed_kt", "track_deg", "squawk", "rssi_db",
+                                "receiver_lat", "receiver_lon"])
+                w.writerows(rows)
+        # Forget aircraft not heard for an hour so the memory doesn't grow forever.
+        cutoff = time.time() - 3600
+        self.last_logged = {k: v for k, v in self.last_logged.items() if v > cutoff}
+
+
+# ---------------------------------------------------------------- Bluetooth beacon for Crow
+
+class BleBeacon:
+    """
+    Advertises the ISS status over Bluetooth LE so Crow (or any BLE scanner) sees a node
+    called "WD-ISS". Uses BlueZ's btmgmt, which ships with Raspberry Pi OS.
+
+    Manufacturer data (company ID 0xFFFF = test/unassigned), little-endian:
+      'I' 'S' 'S'            magic
+      u8   version (1)
+      u8   state  bits 0-1: 0 idle, 1 alert, 2 tracking, 3 processing; bit 7: SSTV event notice
+      u16  minutes until the next rise (0 while tracking, 0xFFFF if unknown)
+      u8   max elevation of the next/current pass, degrees
+      u32  frequency in kHz (e.g. 437825)
+      u16  ISS packets heard this pass
+    """
+    STATES = {"idle": 0, "alert": 1, "tracking": 2, "processing": 3}
+
+    def __init__(self, cfg):
+        self.enabled = cfg.get("bluetooth_beacon", True)
+        self.name = cfg.get("beacon_name", "WD-ISS")[:8]
+        self.last_payload = None
+        self.last_sent = 0
+        self.prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+        if self.enabled:
+            for args in (["power", "on"], ["le", "on"]):
+                self._btmgmt(args)
+
+    def _btmgmt(self, args):
+        try:
+            # input="" gives btmgmt a pipe for stdin; with /dev/null (as under systemd)
+            # it never returns.
+            r = subprocess.run(self.prefix + ["btmgmt"] + args, capture_output=True,
+                               text=True, timeout=10, input="")
+            return r.returncode == 0
+        except Exception:
+            return False
+
+    def update(self, status):
+        if not self.enabled:
+            return
+        state = self.STATES.get(status.get("state"), 0)
+        if status.get("sstv_notice"):
+            state |= 0x80
+        secs = status.get("seconds_to_rise")
+        mins = 0xFFFF if secs is None else min(0xFFFE, secs // 60)
+        freq_khz = int(round(status.get("frequency_mhz", 0) * 1000))
+        mfr = (b"\xff\xff" + b"ISS" + struct.pack("<BBHBIH", 1, state, mins,
+               max(0, min(90, int(status.get("max_elevation_deg") or 0))),
+               freq_khz, min(0xFFFF, status.get("iss_packets", 0))))
+        name = self.name.encode()
+        payload = bytes([len(name) + 1, 0x09]) + name + bytes([len(mfr) + 1, 0xFF]) + mfr
+        # Only re-send when something changed, and not more than every 5 seconds.
+        if payload == self.last_payload or time.time() - self.last_sent < 5:
+            return
+        # -c (connectable) makes the kernel advertise from the Pi's fixed public address.
+        # Without it, non-connectable adverts get a fresh random address on every update,
+        # and scanners like Crow see each one as a new node.
+        if self._btmgmt(["add-adv", "-c", "-d", payload.hex(), "1"]):
+            self.last_payload, self.last_sent = payload, time.time()
+        else:
+            if self.last_payload is None:
+                log("Bluetooth beacon couldn't start (needs btmgmt with sudo; see README).")
+            self.last_sent = time.time()
+
+
+# ---------------------------------------------------------------- SSTV event watcher
+
+MONTHS = {m: i + 1 for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+
+
+def sstv_event_date_soon(sentence, days_ahead=30):
+    """True if the sentence names a calendar date between yesterday and days_ahead from now."""
+    s = sentence.lower()
+    today = utcnow().date()
+    found = []
+    for m in re.finditer(r"\b(20\d\d)-(\d\d)-(\d\d)\b", s):
+        found.append((int(m[1]), int(m[2]), int(m[3])))
+    for m in re.finditer(_MON + r"\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:[^.]{0,12}?(20\d\d))?", s):
+        found.append((int(m[3]) if m[3] else None, MONTHS[m[1]], int(m[2])))
+    for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + _MON + r"(?:\s+(20\d\d))?", s):
+        found.append((int(m[3]) if m[3] else None, MONTHS[m[2]], int(m[1])))
+    for m in re.finditer(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b", s):     # US style m/d[/y]
+        y = int(m[3]) if m[3] else None
+        if y is not None and y < 100:
+            y += 2000
+        found.append((y, int(m[1]), int(m[2])))
+    for y, mo, d in found:
+        for year in ([y] if y else [today.year, today.year + 1]):
+            try:
+                delta = (datetime(year, mo, d).date() - today).days
+            except ValueError:
+                continue
+            if -1 <= delta <= days_ahead:
+                return True
+    return False
+
+
+class SstvWatcher:
+    """
+    Checks the ARISS 'current status of ISS stations' page every few hours (when online)
+    and raises a notice when it mentions SSTV. Heuristic: it reads the page text,
+    so treat the notice as "go look", and switch mode to "sstv" for the event.
+    """
+    URL = "https://www.ariss.org/current-status-of-iss-stations.html"
+    CACHE = os.path.join(HERE, "sstv_notice.json")
+
+    def __init__(self, cfg):
+        self.enabled = cfg.get("sstv_event_alerts", True)
+        self.interval = cfg.get("sstv_check_hours", 6) * 3600
+        self.last_check = 0
+        self.notice = None
+        try:
+            with open(self.CACHE) as f:
+                self.notice = json.load(f)
+        except Exception:
+            pass
+
+    def check(self):
+        """Returns True if a NEW SSTV notice appeared."""
+        if not self.enabled or time.time() - self.last_check < self.interval:
+            return False
+        self.last_check = time.time()
+        try:
+            req = urllib.request.Request(self.URL, headers={"User-Agent": "WardDrive-ISS-tracker"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                html = r.read().decode("utf-8", "replace")
+        except Exception:
+            return False
+        text = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"&nbsp;|&#160;", " ", text)
+        text = re.sub(r"\s+", " ", text)
+        # Only count sentences that mention SSTV *and* a date from yesterday to 30 days out.
+        # The page always carries a generic "we schedule SSTV events periodically" line,
+        # which has no date and must not raise an alert.
+        sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", text)
+                     if "SSTV" in x.upper() and len(x) < 400 and sstv_event_date_soon(x)]
+        if not sentences:
+            if self.notice:
+                self.notice = None
+                try:
+                    os.remove(self.CACHE)
+                except OSError:
+                    pass
+            return False
+        summary = " ".join(sentences[:3])
+        if self.notice and self.notice.get("text") == summary:
+            return False
+        self.notice = {"text": summary, "seen_utc": utcnow().isoformat(), "source": self.URL}
+        with open(self.CACHE, "w") as f:
+            json.dump(self.notice, f, indent=2)
+        log(f"SSTV notice from ARISS: {summary}")
+        return True
+
+
+# ---------------------------------------------------------------- main loop
+
+def main():
+    cfg = load_config()
+    if cfg["latitude"] == 0 and cfg["longitude"] == 0:
+        sys.exit("Set your latitude and longitude in config.json first.")
+    if cfg["mode"] not in MODE_FREQS:
+        sys.exit(f"mode in config.json must be one of: {', '.join(MODE_FREQS)}")
+    if not os.path.isabs(cfg["passes_dir"]):
+        cfg["passes_dir"] = os.path.join(HERE, cfg["passes_dir"])
+    os.makedirs(cfg["passes_dir"], exist_ok=True)
+
+    here = wgs84.latlon(cfg["latitude"], cfg["longitude"], elevation_m=cfg.get("elevation_m", 0))
+    make_beep()
+
+    session = None
+    last_summary = None
+    beacon = BleBeacon(cfg)
+    aircraft = AircraftLogger(cfg)
+    aircraft.resume()
+    sstv_watch = SstvWatcher(cfg)
+    doppler_on = cfg.get("doppler_correction", True)
+    doppler_step = cfg.get("doppler_step_hz", 3000)
+    auto = cfg["mode"] == "aprs_auto"
+    mode_freqs = lookup_aprs_frequencies() if auto else MODE_FREQS[cfg["mode"]]
+
+    def shutdown(*_):
+        if session:
+            session.stop()
+            session.finish()
+            run_hook(cfg["hooks"].get("after_pass"), "Handing RTL-SDR back")
+            aircraft.resume()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    state = "idle"
+    sat, p = None, None
+    last_refresh_check = 0
+
+    while True:
+        now = utcnow()
+
+        # Re-check orbit data hourly (never mid-pass).
+        if state != "tracking" and (sat is None or time.time() - last_refresh_check > 3600):
+            refresh_tle(cfg["tle_max_age_hours"])
+            last_refresh_check = time.time()
+            if sstv_watch.check():
+                beep(2)
+            if not os.path.exists(TLE_PATH):
+                time.sleep(60)
+                continue
+            sat = load_satellite()
+            p = None
+        if p is None or (state == "idle" and now > p["set"]):
+            p = next_pass(sat, here, cfg["min_elevation_deg"])
+            if p:
+                log(f"Next pass {p['rise'].astimezone():%a %H:%M}, max {p['max_el']}°, "
+                    f"{(p['set'] - p['rise']).seconds // 60} min")
+
+        el, az, km = look_angles(sat, here)
+        status = {
+            "state": state,
+            "mode": cfg["mode"],
+            "frequency_mhz": session.freq if session else mode_freqs[0],
+            "planned_frequencies_mhz": mode_freqs,
+            "updated": now.isoformat(),
+            "iss_elevation_deg": el,
+            "iss_azimuth_deg": az,
+            "iss_direction": compass(az),
+            "iss_distance_km": km,
+            "tle_age_days": round((tle_age_hours() or 0) / 24, 1),
+            "last_pass": last_summary,
+            "sstv_notice": sstv_watch.notice,
+        }
+
+        if p:
+            until_rise = (p["rise"] - now).total_seconds()
+            until_set = (p["set"] - now).total_seconds()
+            status.update({
+                "next_rise": p["rise"].isoformat(),
+                "next_set": p["set"].isoformat(),
+                "max_elevation_deg": p["max_el"],
+                "seconds_to_rise": max(0, int(until_rise)),
+                "seconds_to_set": max(0, int(until_set)),
+            })
+
+            if state == "idle" and 0 < until_rise <= cfg["alert_minutes"] * 60:
+                state = "alert"
+                log(f"ISS rises in {int(until_rise // 60)} min — alerting")
+                if auto:
+                    mode_freqs = lookup_aprs_frequencies()   # set the right frequency before the pass
+                beep(3)
+
+            if state in ("idle", "alert") and until_rise <= 0 < until_set:
+                state = "tracking"
+                beep(1)
+                aircraft.pause()
+                run_hook(cfg["hooks"].get("before_pass"), "Freeing RTL-SDR")
+                time.sleep(1)
+                session = PassSession(cfg, sat, here, p, mode_freqs)
+                if doppler_on and session.is_aprs:
+                    session.offset_hz = doppler_offset_hz(sat, here, session.freq)
+                session.start()
+
+            if state == "tracking":
+                status["packets_heard"] = session.packets
+                status["iss_packets"] = session.iss_packets
+                if until_set <= 0:
+                    session.stop()
+                    run_hook(cfg["hooks"].get("after_pass"), "Handing RTL-SDR back")
+                    aircraft.resume()
+                    state = "processing"
+                    status["state"] = state
+                    write_status(cfg, status)
+                    last_summary = session.finish()
+                    session = None
+                    state = "idle"
+                    p = None
+                elif (len(session.freqs) > 1 and session.freq == session.freqs[0]
+                      and now >= p["rise"] + (p["set"] - p["rise"]) / 2):
+                    log("Halfway through the pass; switching APRS frequency")
+                    session.switch_to_next_frequency()
+                elif doppler_on and session.is_aprs and abs(
+                        doppler_offset_hz(sat, here, session.freq) - session.offset_hz) >= doppler_step:
+                    session.retune(doppler_offset_hz(sat, here, session.freq))
+                elif not session.alive():
+                    log("Radio stopped unexpectedly; restarting")
+                    session.start()
+
+        if state != "tracking":
+            aircraft.poll()
+        status["aircraft_now"] = aircraft.count_now if state != "tracking" else 0
+        status["aircraft_today"] = len(aircraft.seen_today)
+        status["state"] = state
+        write_status(cfg, status)
+        beacon.update(status)
+        time.sleep(1 if state == "tracking" else 5)
+
+
+if __name__ == "__main__":
+    main()

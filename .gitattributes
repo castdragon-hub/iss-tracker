@@ -1,0 +1,7 @@
+# Scripts run on the Pi: always LF, even when checked out on Windows.
+*.sh text eol=lf
+*.py text eol=lf
+*.service text eol=lf
+iss text eol=lf
+*.example text eol=lf
+*.png binary

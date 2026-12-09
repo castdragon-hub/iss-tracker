@@ -1,0 +1,267 @@
+# ISS tracker for Ward Drive
+
+A Raspberry Pi 5 + RTL-SDR station that listens to the International Space Station.
+
+- Predicts ISS passes over your location, offline, and beeps a few minutes before one starts.
+- When the ISS rises it tunes the RTL-SDR automatically (with Doppler correction), then logs, records or decodes
+  what it hears until the station goes below the horizon. Each pass is saved as one zip file.
+- Between passes it logs aircraft (ADS-B, 1090 MHz) with the same dongle.
+- Advertises its status over Bluetooth LE as **WD-ISS**, so a [The Murder](https://github.com/castdragon-hub/the-murder)
+  hub shows it as a gold ISS crow, and writes a JSON status file for a local screen.
+
+Everything is receive only. No license is needed to listen.
+
+## Hardware
+
+- Raspberry Pi 5 running Raspberry Pi OS (Bookworm or Trixie, 64-bit)
+- RTL-SDR dongle (RTL2832U)
+- An antenna for 2 m (145 MHz). A dual-band 2 m / 70 cm antenna also covers 437.825 MHz.
+  A simple 2 m vertical or V-dipole (about 50 cm per element) is much better than the dongle's stock whip.
+- Optional: a speaker (the beep and the SSTV/voice audio), internet access (orbit data, package install)
+
+## Install
+
+Choose one of two methods.
+
+### A. On a Pi you can log into
+
+```
+git clone https://github.com/castdragon-hub/iss-tracker.git ~/iss_tracker
+cd ~/iss_tracker
+cp config.example.json config.json
+nano config.json                     # set latitude, longitude, elevation_m (and operator, optional)
+
+sudo apt update
+sudo apt install rtl-sdr alsa-utils sox direwolf python3-pip
+pip install skyfield sstv --break-system-packages
+sudo install -m 755 iss /usr/local/bin/iss        # the status command (optional)
+```
+
+1. Plug in the RTL-SDR and check that it's found: `rtl_test` (Ctrl+C to stop). If it says the device is busy, run
+   `sudo modprobe -r dvb_usb_rtl28xxu` or reboot.
+2. Test it: `python3 iss_tracker.py`. It downloads the orbit data and prints the time of the next pass.
+3. Run it on every boot. If your username isn't `pi`, change `pi` in `iss-tracker.service` first.
+   ```
+   sudo cp iss-tracker.service /etc/systemd/system/
+   sudo systemctl enable --now iss-tracker
+   ```
+4. Optional extras: [aircraft between passes](#aircraft-between-passes-ads-b) and the
+   [Bluetooth beacon](#bluetooth-beacon-wd-iss). Both need a sudoers line.
+
+### B. Headless, from the SD card (no screen or keyboard)
+
+This works on a Raspberry Pi OS card that already has a user (made with Raspberry Pi Imager or booted once). On the
+next boot it installs everything, including Wi-Fi, SSH, packages, the ADS-B receiver and the sudoers lines.
+
+1. Put the card in your computer. Copy this repository into the boot partition as a folder named `iss_tracker`
+   (so `bootfs/iss_tracker/iss_tracker.py` exists).
+2. In that folder:
+   - `config.json`: copy `config.example.json` and set your latitude and longitude.
+   - `wifi.txt` (optional): copy `sd-install/wifi.txt.example` and fill it in. The SSID is case-sensitive. The file
+     is deleted from the card once it's been applied.
+   - `authorized_keys` (optional): your SSH public key(s), one per line, for password-less login.
+3. Add this to the end of the single line in `bootfs/cmdline.txt`, with a space before it and no new line:
+   ```
+   systemd.run=/boot/firmware/iss_tracker/sd-install/setup.sh systemd.run_success_action=reboot systemd.run_failure_action=reboot systemd.unit=kernel-command-line.target
+   ```
+   Keep a copy of the original `cmdline.txt`. The installer removes this text again on its first run.
+4. Put the card in the Pi and power it on. It boots briefly, sets things up, and reboots. When it's online it installs
+   the packages, which takes 10 to 20 minutes. The green light blinks fast while it installs and switches to a
+   double-pulse heartbeat when it's done.
+5. Progress and errors go to `iss_tracker/setup.log` on the boot partition, so you can read it by putting the card
+   back in your computer. If Wi-Fi doesn't connect, the log shows why every few minutes.
+
+Then log in with `ssh <user>@<hostname>.local` (often `raspberrypi.local`) and run `iss`.
+
+## Checking on it
+
+```
+iss            service health, radio found, next pass, APRS packets from recent passes
+iss log        the tracker's live log (Ctrl+C to stop); watch it during a pass
+iss packets    every APRS packet heard, all passes
+```
+
+Packets only come in while the ISS is overhead, usually a few passes a day of about 10 minutes each. Between passes,
+`iss` shows `IDLE` with a countdown to the next pass. Times are shown in the Pi's time zone: set it with
+`sudo timedatectl set-timezone America/New_York` (or your zone).
+
+## Modes (set `mode` in config.json)
+
+| Mode | Frequency | What you get |
+|---|---|---|
+| `aprs_auto` (default) | Whichever ISS APRS frequency is active | Five minutes before each pass it checks SatNOGS DB (an open database that tracks ARISS transmitter changes) for the active APRS frequency, then tunes to it. Offline, it uses the last answer it got, or both frequencies split across the pass if it has never checked. |
+| `aprs_both` | 437.825 MHz for the first half of the pass, then 145.825 MHz | `packets.csv`, with every decoded APRS packet stamped with the UTC time, frequency, where the ISS was and your location. The `via_iss` column marks packets relayed through the ISS (RS0ISS / ARISS). |
+| `aprs_uhf` | 437.825 MHz | The same, UHF only. ARISS moved APRS here while the VHF radio is out of service. |
+| `aprs_vhf` | 145.825 MHz | The same, VHF only. The usual frequency once the VHF radio is back. |
+| `sstv` | 145.800 MHz | Records the pass, then decodes the slow-scan TV picture to `sstv_image.png`. Use it during ARISS SSTV events (see ariss.org). |
+| `voice` | 145.800 MHz | Plays the audio and records it. |
+
+One RTL-SDR can only listen on one frequency at a time, so `aprs_both` splits each pass in half.
+Once you know which frequency the ISS is using, set that mode to hear the whole pass.
+
+## What a saved pass looks like
+
+```
+passes/ISS_20261208_2241Z_aprs.zip
+  summary.json    pass times (UTC), max elevation, your location, packet counts, image names
+  packets.csv     decoded packets (aprs mode)
+  sstv_image.png  decoded picture (sstv mode)
+  recording_*.wav the raw audio of the pass (APRS: numbered pieces split at each Doppler retune)
+```
+
+`summary.json` and `packets.csv` include your latitude/longitude and the `operator` name from config.json. Keep
+that in mind before you share them.
+
+## Settings
+
+| Setting | What it does |
+|---|---|
+| `latitude`, `longitude`, `elevation_m` | Your location. Required. The tracker won't start at 0, 0. |
+| `operator` | Optional name or callsign written into each pass summary. |
+| `alert_minutes` | How early the beep warning goes off. |
+| `min_elevation_deg` | Ignores passes lower than this. Low passes are mostly blocked by trees and hills. |
+| `tle_max_age_hours` | How often to refresh the orbit data when online. |
+| `radio.gain` | RTL-SDR gain. Turn it down if strong nearby transmitters swamp it. |
+| `radio.squelch` | Voice mode only. 0 = always open; 50 to 150 mutes the hiss. |
+| `radio.play_audio` | Play SSTV/voice audio through the speaker while recording. |
+| `keep_recordings` | Set to false to delete the WAV after packets or a picture were decoded, to save space. |
+| `doppler_correction`, `doppler_step_hz` | APRS retuning, see below. |
+| `hooks.before_pass` / `after_pass` | Commands to run when the RTL-SDR is taken over and handed back, if something else uses it, e.g. `sudo systemctl stop my-scanner`. |
+| `bluetooth_beacon`, `beacon_name` | The WD-ISS beacon (name up to 8 characters). |
+| `sstv_event_alerts`, `sstv_check_hours` | SSTV event alerts, see below. |
+| `adsb.*` | Aircraft logging between passes. |
+
+Restart after editing: `sudo systemctl restart iss-tracker`.
+
+## Doppler correction (APRS modes)
+
+As the ISS flies over, its signal drifts by up to about ±3.5 kHz on 145 MHz and ±10 kHz on 437 MHz.
+In the APRS modes the tracker works out the drift every second and retunes whenever it has
+moved by `doppler_step_hz` (3 kHz by default). Each retune makes a gap of about a second, which is
+why the recording is split into numbered files. Every packet in `packets.csv` records the
+correction that was applied (`doppler_correction_hz`). SSTV and voice don't retune, so their
+recording stays as one continuous file. FM covers their smaller drift.
+
+## Aircraft between passes (ADS-B)
+
+When no ISS pass is happening, the RTL-SDR listens to aircraft on 1090 MHz. The tracker stops
+the aircraft receiver a moment before each pass and starts it again when the pass ends. Each
+aircraft heard goes into `aircraft/aircraft_<date>.csv` (callsign, ICAO code, position,
+altitude, speed, signal strength), at most once a minute per aircraft. The status file shows
+`aircraft_now` and `aircraft_today`.
+
+Setup (once; the headless installer does this for you):
+
+```
+# install readsb, the aircraft decoder (it runs as its own service)
+sudo bash -c "$(wget -O - https://github.com/wiedehopf/adsb-scripts/raw/master/readsb-install.sh)"
+sudo readsb-set-location <latitude> <longitude>
+
+# let the tracker stop/start it around ISS passes without a password (replace pi with your user)
+echo 'pi ALL=(root) NOPASSWD: /usr/bin/systemctl stop readsb, /usr/bin/systemctl start readsb' | sudo tee /etc/sudoers.d/iss-adsb
+```
+
+To check that it's hearing planes, open `http://<pi-address>/tar1090` in a browser on the same network.
+Set `adsb.enabled` to false to turn it off.
+
+## Bluetooth beacon (WD-ISS)
+
+The Pi advertises itself over Bluetooth LE as **WD-ISS**. A [The Murder](https://github.com/castdragon-hub/the-murder)
+hub shows it as a gold ISS crow, and any BLE scanner app (e.g. nRF Connect) can see it.
+
+The beacon uses `btmgmt`, which needs root. Let the tracker run it without a password (the headless installer does
+this for you; replace `pi` with your user):
+
+```
+echo 'pi ALL=(root) NOPASSWD: /usr/bin/btmgmt' | sudo tee /etc/sudoers.d/iss-beacon
+```
+
+It advertises from the Pi's fixed public Bluetooth address (the advert is flagged connectable, which is what makes
+the kernel use that address). That way a hub sees one node that keeps its nickname, instead of a new random-address
+node every time the countdown changes.
+
+Manufacturer data (company ID `0xFFFF`), little-endian:
+
+| Bytes | Field |
+|---|---|
+| 3 | `ISS` (magic) |
+| 1 | version = 1 |
+| 1 | state: bits 0-1 = 0 idle, 1 alert, 2 tracking, 3 processing; bit 7 = SSTV event notice |
+| 2 | minutes until the next rise (0 while tracking, 0xFFFF unknown) |
+| 1 | max elevation of the pass, degrees |
+| 4 | frequency in kHz (e.g. 437825) |
+| 2 | ISS packets heard this pass |
+
+Reading it on an ESP32 (Arduino BLE), in the scan callback:
+
+```cpp
+std::string m = dev.getManufacturerData();
+if (m.size() >= 16 && (uint8_t)m[0] == 0xFF && (uint8_t)m[1] == 0xFF &&
+    m[2] == 'I' && m[3] == 'S' && m[4] == 'S') {
+  uint8_t  state      = m[6] & 0x03;
+  bool     sstvEvent  = m[6] & 0x80;
+  uint16_t minsToRise = (uint8_t)m[7] | ((uint8_t)m[8] << 8);
+  uint8_t  maxEl      = m[9];
+  uint32_t freqKhz    = (uint8_t)m[10] | ((uint8_t)m[11] << 8) | ((uint8_t)m[12] << 16) | ((uint32_t)(uint8_t)m[13] << 24);
+  uint16_t issPkts    = (uint8_t)m[14] | ((uint8_t)m[15] << 8);
+}
+```
+
+Set `bluetooth_beacon` to false to turn it off.
+
+## SSTV event alerts
+
+Every 6 hours, when the Pi is online, it reads the ARISS
+["current status of ISS stations"](https://www.ariss.org/current-status-of-iss-stations.html) page. If a sentence
+there mentions SSTV **and** a date from yesterday to 30 days ahead (e.g. "December 18-20", "18th December",
+"2026-12-18", "12/18"), the tracker beeps twice, logs the sentence, puts it in the status file (`sstv_notice`) and
+sets the SSTV bit in the beacon. The page's standing "we schedule SSTV events periodically" line has no date, so it
+doesn't trigger an alert. This is a text check, so treat the alert as a heads-up and read the announcement.
+
+For the event, set `mode` to `sstv`. Some events use 437.825 MHz instead of 145.800. When that happens, change the
+`sstv` frequency in `MODE_FREQS` near the top of `iss_tracker.py`.
+
+## Status file (for a local screen)
+
+The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
+(idle / alert / tracking / processing), `mode`, `frequency_mhz`, `iss_direction`,
+`iss_elevation_deg`, `seconds_to_rise`, `seconds_to_set`, `max_elevation_deg`,
+`packets_heard`, `iss_packets` while tracking, `last_pass` (the summary of the previous pass), `sstv_notice`,
+`aircraft_now` and `aircraft_today`. Splash images for a 480x320 or 800x480 screen are in `assets/`.
+
+## Troubleshooting
+
+- **`apt` fails with "404 Not Found" or "Not live until …"**: the Pi's clock is wrong. The Pi has no battery-backed
+  clock and starts from the last saved time until it reaches a time server. Wait a minute for
+  `timedatectl` to show `System clock synchronized: yes`, then run `sudo apt update` again. The headless installer
+  waits for this itself.
+- **Headless install never gets online**: read `setup.log` on the boot partition. Check the SSID's capitalization,
+  and that `COUNTRY=` is set (Raspberry Pi OS keeps Wi-Fi off until a country is set).
+- **`iss` says the RTL-SDR is NOT FOUND**: check `lsusb` for `RTL2838`. Try another USB port or cable.
+- **WD-ISS doesn't show up**: `journalctl -u iss-tracker | grep -i beacon`. "couldn't start" means the btmgmt
+  sudoers line is missing. Check that Bluetooth is on: `bluetoothctl show`.
+- **Tracker exits at start**: `journalctl -u iss-tracker -n 30`. Most often it's a missing or invalid `config.json`,
+  or latitude/longitude still at 0, 0.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `iss_tracker.py` | The tracker |
+| `config.example.json` | Settings template; copy to `config.json` (git ignores `config.json`) |
+| `iss-tracker.service` | systemd unit |
+| `iss` | The `iss` status command |
+| `sd-install/` | Headless installer: `setup.sh` (first boot), `stage2.sh` (online part), `wifi.txt.example` |
+| `assets/` | Splash images for a status screen |
+
+## Notes
+
+- The ISS isn't always transmitting. APRS is the most reliable; SSTV and voice happen at scheduled events. Check
+  [ariss.org](https://www.ariss.org) for which frequency is active.
+- Direwolf is configured with no transmitter.
+- Orbit data comes from [CelesTrak](https://celestrak.org), the active APRS frequency from
+  [SatNOGS DB](https://db.satnogs.org), and ADS-B decoding from [readsb](https://github.com/wiedehopf/readsb).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

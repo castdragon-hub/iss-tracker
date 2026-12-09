@@ -1,0 +1,20 @@
+# your settings and secrets
+config.json
+wifi.txt
+authorized_keys
+
+# created by the tracker at runtime
+iss.tle
+beep.wav
+direwolf-sdr.conf
+aprs_freqs.json
+sstv_notice.json
+passes/
+aircraft/
+
+# created by the SD installer
+setup.log
+
+__pycache__/
+*.pyc
+*.zip

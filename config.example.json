@@ -1,0 +1,37 @@
+{
+  "latitude": 0,
+  "longitude": 0,
+  "elevation_m": 0,
+  "operator": "",
+  "mode": "aprs_auto",
+  "min_elevation_deg": 10,
+  "alert_minutes": 5,
+  "tle_max_age_hours": 24,
+  "status_file": "/tmp/iss_status.json",
+  "passes_dir": "passes",
+  "keep_recordings": true,
+  "doppler_correction": true,
+  "doppler_step_hz": 3000,
+  "bluetooth_beacon": true,
+  "beacon_name": "WD-ISS",
+  "sstv_event_alerts": true,
+  "sstv_check_hours": 6,
+  "radio": {
+    "device_index": 0,
+    "sample_rate": "24k",
+    "gain": 40,
+    "squelch": 0,
+    "play_audio": true
+  },
+  "hooks": {
+    "before_pass": "",
+    "after_pass": ""
+  },
+  "adsb": {
+    "enabled": true,
+    "service": "readsb",
+    "aircraft_json": "/run/readsb/aircraft.json",
+    "log_interval_seconds": 60,
+    "log_dir": "aircraft"
+  }
+}

@@ -9,6 +9,9 @@ beep.wav
 direwolf-sdr.conf
 aprs_freqs.json
 sstv_notice.json
+wdgwars_queue.json
+wdgwars_push.request
+wdgwars_push.result
 passes/
 aircraft/
 

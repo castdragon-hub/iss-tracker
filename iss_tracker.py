@@ -25,8 +25,11 @@ Needs on the Pi:
   pip install skyfield sstv --break-system-packages
 """
 
+import base64
 import csv
 import glob
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -38,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import wave
 from datetime import datetime, timedelta, timezone
@@ -470,6 +474,7 @@ class AircraftLogger:
         self.seen_today = set()
         self.day = None
         self.count_now = 0
+        self.wdgwars = None          # WdgwarsUploader, set by main() when enabled
         self.prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
         if self.enabled:
             os.makedirs(self.log_dir, exist_ok=True)
@@ -527,6 +532,10 @@ class AircraftLogger:
                 self.cfg["latitude"], self.cfg["longitude"],
             ])
         self.count_now = current
+        if self.wdgwars:
+            for ac in data.get("aircraft", []):
+                if ac.get("seen", 99) <= 30:
+                    self.wdgwars.add(ac, now)
         if rows:
             with open(path, "a", newline="") as f:
                 w = csv.writer(f)
@@ -538,6 +547,206 @@ class AircraftLogger:
         # Forget aircraft not heard for an hour so the memory doesn't grow forever.
         cutoff = time.time() - 3600
         self.last_logged = {k: v for k, v in self.last_logged.items() if v > cutoff}
+
+
+# ---------------------------------------------------------------- WDG Wars uploads (aircraft)
+
+class WdgwarsUploader:
+    """
+    Sends the aircraft readsb hears to WDG Wars (wdgwars.pl), which counts them on your profile.
+    Each aircraft with a position is queued once (its first sighting) and kept in a file, so the
+    queue grows for as long as you like and survives reboots. It is sent automatically every
+    `upload_minutes` (20 by default; 0 = only by hand), and whenever you run `iss push` (which
+    drops a request file the tracker picks up). An aircraft already sent isn't queued again for `resend_hours`.
+
+    Wire format: WDG Wars' signed JSON upload. The body is {"data", "nonce", "sig"}, where data is
+    base64 of compact JSON {"networks": [], "aircraft": [...], "meshcore_nodes": []} and sig is
+    HMAC-SHA256(key=API key, msg=nonce + data) in hex, sent with an X-API-Key header.
+    """
+    QUEUE = os.path.join(HERE, "wdgwars_queue.json")
+    PUSH_REQUEST = os.path.join(HERE, "wdgwars_push.request")   # created by `iss push`
+    PUSH_RESULT = os.path.join(HERE, "wdgwars_push.result")     # written when that push ends
+    UA = "WardDrive-ISS-tracker/1.0 (+https://github.com/castdragon-hub/iss-tracker)"
+    ICAO_RE = re.compile(r"^[0-9A-F]{6}$")
+
+    def __init__(self, cfg):
+        w = cfg.get("wdgwars", {})
+        self.key = (w.get("api_key") or "").strip()
+        self.enabled = bool(w.get("enabled")) and bool(self.key)
+        self.url = w.get("api_url", "https://wdgwars.pl/endpoint/upload/")
+        self.me_url = w.get("me_url", "https://wdgwars.pl/endpoint/me")
+        mins = w.get("upload_minutes", 20) or 0
+        self.every = max(5, mins) * 60 if mins > 0 else None     # None = manual (iss push) only
+        self.resend = w.get("resend_hours", 24) * 3600
+        self.batch = 500
+        self.lock = threading.Lock()
+        self.thread = None
+        self.next_try = time.time() + 60          # first automatic upload a minute after start
+        self.next_save = time.time() + 300
+        self.state = {"queued": 0, "last_upload": None, "last_result": None,
+                      "total_imported": 0, "total_already_seen": 0}
+        self.pending, self.sent = {}, {}
+        try:
+            with open(self.QUEUE) as f:
+                saved = json.load(f)
+            self.pending, self.sent = saved.get("pending", {}), saved.get("sent", {})
+            self.state.update(saved.get("state", {}))
+        except Exception:
+            pass
+        if w.get("enabled") and not self.key:
+            log("WDG Wars upload is enabled but wdgwars.api_key is empty; not uploading.")
+
+    def _save(self):
+        tmp = self.QUEUE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"pending": self.pending, "sent": self.sent, "state": self.state}, f)
+        os.replace(tmp, self.QUEUE)
+
+    def add(self, ac, now):
+        """Queue one readsb aircraft entry (first sighting with a position wins)."""
+        icao = (ac.get("hex") or "").strip().upper()
+        if not self.ICAO_RE.match(icao):                 # skips "~" non-ICAO / TIS-B addresses
+            return
+        lat, lon = ac.get("lat"), ac.get("lon")
+        if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return
+        with self.lock:
+            if icao in self.pending or time.time() - self.sent.get(icao, 0) < self.resend:
+                return
+
+            def num(*keys):
+                for k in keys:
+                    v = ac.get(k)
+                    if isinstance(v, (int, float)):
+                        return int(round(v))
+                return 0
+            self.pending[icao] = {
+                "icao": icao, "callsign": (ac.get("flight") or "").strip(),
+                "lat": round(lat, 6), "lon": round(lon, 6),
+                "alt_ft": num("alt_baro", "alt_geom"), "speed_kt": num("gs"),
+                "heading": num("track", "true_heading"),
+                "first_seen": now.strftime("%Y-%m-%d %H:%M:%S"), "type": "ADSB",
+            }
+
+    def envelope(self, records):
+        payload = {"networks": [], "aircraft": records, "meshcore_nodes": []}
+        data = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+        nonce = os.urandom(8).hex()
+        sig = hmac.new(self.key.encode(), (nonce + data).encode(), hashlib.sha256).hexdigest()
+        return {"data": data, "nonce": nonce, "sig": sig}
+
+    def _post(self, url, body=None):
+        headers = {"X-API-Key": self.key, "User-Agent": self.UA, "Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method="POST" if body is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                txt = r.read().decode("utf-8", "replace")
+                return r.status, (json.loads(txt) if txt else {})
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode("utf-8", "replace")
+            try:
+                return e.code, json.loads(txt)
+            except ValueError:
+                return e.code, {"error": txt[:200]}
+
+    def check_key(self):
+        """GET /me: returns (http status, response) — used by --wdgwars-check."""
+        return self._post(self.me_url)
+
+    def _upload(self, manual=False):
+        try:
+            self._upload_inner()
+        except Exception as e:                       # never let an upload error kill the thread silently
+            self.state["last_result"] = f"failed: {e}"
+            log(f"WDG Wars upload failed: {e}")
+        if manual:
+            try:
+                with open(self.PUSH_RESULT, "w") as f:
+                    json.dump(self.status(), f)
+            except OSError:
+                pass
+
+    def _upload_inner(self):
+        with self.lock:
+            records = list(self.pending.values())
+        if not records:
+            self.state["last_result"] = "nothing queued"
+        imported = already = 0
+        for i in range(0, len(records), self.batch):
+            chunk = records[i:i + self.batch]
+            try:
+                status, resp = self._post(self.url, self.envelope(chunk))
+            except Exception as e:
+                self.state["last_result"] = f"offline or failed: {e.__class__.__name__}"
+                self.next_try = time.time() + 600
+                break
+            if status == 429 or status == 413:
+                wait = float(resp.get("retry_after") or 60)
+                self.state["last_result"] = f"HTTP {status}, retrying in {int(wait)} s"
+                self.next_try = time.time() + max(wait, 60)
+                break
+            if status >= 400 or resp.get("ok") is False:
+                err = resp.get("error") or resp.get("message") or f"HTTP {status}"
+                self.state["last_result"] = f"rejected: {err}"
+                log(f"WDG Wars upload rejected ({status}): {err}")
+                self.next_try = time.time() + (3600 if 400 <= status < 500 else 600)
+                break
+            imported += int(resp.get("aircraft_imported", resp.get("imported", 0)) or 0)
+            already += int(resp.get("aircraft_already_seen", resp.get("already_seen", 0)) or 0)
+            with self.lock:
+                for r in chunk:
+                    self.sent[r["icao"]] = time.time()
+                    self.pending.pop(r["icao"], None)
+            if resp.get("new_badges"):
+                log(f"WDG Wars: new badge(s) {resp['new_badges']}")
+        else:
+            if records:
+                self.state["last_result"] = f"ok: sent {len(records)}, {imported} new, {already} already seen"
+                self.state["total_imported"] += imported
+                self.state["total_already_seen"] += already
+                log(f"WDG Wars upload: {len(records)} aircraft, {imported} new, {already} already seen")
+        self.state["last_upload"] = utcnow().isoformat()
+        with self.lock:
+            cutoff = time.time() - self.resend
+            self.sent = {k: v for k, v in self.sent.items() if v > cutoff}
+            self._save()
+
+    def tick(self):
+        """Call from the main loop: saves the queue every few minutes, and starts an upload when
+        `iss push` asked for one or the automatic interval is due."""
+        if self.thread and self.thread.is_alive():
+            return
+        if time.time() >= self.next_save:
+            self.next_save = time.time() + 300
+            with self.lock:
+                self._save()
+        manual = os.path.exists(self.PUSH_REQUEST)
+        if manual:
+            try:
+                os.remove(self.PUSH_REQUEST)
+            except OSError:
+                pass
+            if not self.enabled:
+                self.state["last_result"] = ("not sent: set wdgwars.enabled to true and "
+                                             "wdgwars.api_key in config.json")
+                with open(self.PUSH_RESULT, "w") as f:
+                    json.dump(self.status(), f)
+                return
+        elif not (self.enabled and self.every and self.pending and time.time() >= self.next_try):
+            return
+        if self.every:
+            self.next_try = time.time() + self.every
+        self.thread = threading.Thread(target=self._upload, args=(manual,), daemon=True)
+        self.thread.start()
+
+    def status(self):
+        with self.lock:
+            return dict(self.state, queued=len(self.pending), enabled=self.enabled)
 
 
 # ---------------------------------------------------------------- Bluetooth beacon for Crow
@@ -717,6 +926,9 @@ def main():
     last_summary = None
     beacon = BleBeacon(cfg)
     aircraft = AircraftLogger(cfg)
+    wdgwars = WdgwarsUploader(cfg)
+    if aircraft.enabled:
+        aircraft.wdgwars = wdgwars      # queue planes even before a key is set; `iss push` sends them
     aircraft.resume()
     sstv_watch = SstvWatcher(cfg)
     doppler_on = cfg.get("doppler_correction", True)
@@ -833,11 +1045,30 @@ def main():
             aircraft.poll()
         status["aircraft_now"] = aircraft.count_now if state != "tracking" else 0
         status["aircraft_today"] = len(aircraft.seen_today)
+        wdgwars.tick()
+        status["wdgwars"] = wdgwars.status()
         status["state"] = state
         write_status(cfg, status)
         beacon.update(status)
         time.sleep(1 if state == "tracking" else 5)
 
 
+def wdgwars_check():
+    """python3 iss_tracker.py --wdgwars-check : test the API key without uploading anything."""
+    up = WdgwarsUploader(load_config())
+    if not up.key:
+        sys.exit("No wdgwars.api_key in config.json.")
+    status, resp = up.check_key()
+    if status == 200 and resp.get("ok", True) is not False:
+        print(f"Key OK: {resp.get('username', '?')}  aircraft={resp.get('aircraft', '?')}  "
+              f"wifi={resp.get('wifi', '?')}  total={resp.get('total', '?')}")
+        print(f"{len(up.pending)} aircraft queued for the next push.")
+    else:
+        sys.exit(f"Key check failed (HTTP {status}): {resp.get('error') or resp}")
+
+
 if __name__ == "__main__":
-    main()
+    if "--wdgwars-check" in sys.argv:
+        wdgwars_check()
+    else:
+        main()

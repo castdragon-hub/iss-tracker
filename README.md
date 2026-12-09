@@ -5,7 +5,8 @@ A Raspberry Pi 5 + RTL-SDR station that listens to the International Space Stati
 - Predicts ISS passes over your location, offline, and beeps a few minutes before one starts.
 - When the ISS rises it tunes the RTL-SDR automatically (with Doppler correction), then logs, records or decodes
   what it hears until the station goes below the horizon. Each pass is saved as one zip file.
-- Between passes it logs aircraft (ADS-B, 1090 MHz) with the same dongle.
+- Between passes it logs aircraft (ADS-B, 1090 MHz) with the same dongle, and can send them to
+  [WDG Wars](https://wdgwars.pl) every 20 minutes or whenever you run `iss push`.
 - Advertises its status over Bluetooth LE as **WD-ISS**, so a [The Murder](https://github.com/castdragon-hub/the-murder)
   hub shows it as a gold ISS crow, and writes a JSON status file for a local screen.
 
@@ -79,6 +80,8 @@ Then log in with `ssh <user>@<hostname>.local` (often `raspberrypi.local`) and r
 iss            service health, radio found, next pass, APRS packets from recent passes
 iss log        the tracker's live log (Ctrl+C to stop); watch it during a pass
 iss packets    every APRS packet heard, all passes
+iss push       send the queued aircraft to WDG Wars now
+iss wdgwars    check your WDG Wars API key (uploads nothing)
 ```
 
 Packets only come in while the ISS is overhead, usually a few passes a day of about 10 minutes each. Between passes,
@@ -130,6 +133,7 @@ that in mind before you share them.
 | `bluetooth_beacon`, `beacon_name` | The WD-ISS beacon (name up to 8 characters). |
 | `sstv_event_alerts`, `sstv_check_hours` | SSTV event alerts, see below. |
 | `adsb.*` | Aircraft logging between passes. |
+| `wdgwars.*` | Aircraft uploads to WDG Wars, see below. |
 
 Restart after editing: `sudo systemctl restart iss-tracker`.
 
@@ -163,6 +167,35 @@ echo 'pi ALL=(root) NOPASSWD: /usr/bin/systemctl stop readsb, /usr/bin/systemctl
 
 To check that it's hearing planes, open `http://<pi-address>/tar1090` in a browser on the same network.
 Set `adsb.enabled` to false to turn it off.
+
+## WDG Wars (aircraft uploads)
+
+[WDG Wars](https://wdgwars.pl) counts the aircraft you hear on your profile (Plane Spotter, Plane Hunter and Sky
+Watcher badges). The tracker keeps every aircraft readsb reports with a position in a queue file
+(`wdgwars_queue.json`). The queue is kept on disk, so it survives reboots and grows for as long as the Pi is
+offline.
+
+1. Log in at wdgwars.pl and copy the API key from your profile.
+2. In `config.json`:
+   ```
+   "wdgwars": {
+     "enabled": true,
+     "api_key": "<your 64-character key>",
+     "upload_minutes": 20,
+     "resend_hours": 24
+   }
+   ```
+   `config.json` is ignored by git, so the key stays on the Pi.
+3. `sudo systemctl restart iss-tracker`, then `iss wdgwars` to check the key. This uploads nothing.
+
+The queue is sent every `upload_minutes` (set it to 0 to send only by hand). Run `iss push` to send it now and see
+the result. `iss` shows how many aircraft are queued and how the last upload went. Each aircraft is sent once,
+with its first position, and isn't queued again for `resend_hours`. Aircraft without a position, and non-ICAO
+(TIS-B, `~`) addresses, are skipped.
+
+Uploads use WDG Wars' signed JSON API (`POST https://wdgwars.pl/endpoint/upload/`, `X-API-Key` header, HMAC-SHA256
+over the nonce and payload), in batches of 500. A busy server (429) or an offline Pi keeps the queue for the next
+try. ISS APRS packets are not sent; WDG Wars has no category for them.
 
 ## Bluetooth beacon (WD-ISS)
 
@@ -254,6 +287,9 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 | `sd-install/` | Headless installer: `setup.sh` (first boot), `stage2.sh` (online part), `wifi.txt.example` |
 | `assets/` | Splash images for a status screen |
 
+At runtime the tracker also writes `iss.tle`, `aprs_freqs.json`, `sstv_notice.json`, `wdgwars_queue.json`,
+`passes/` and `aircraft/` next to itself (all ignored by git).
+
 ## Notes
 
 - The ISS isn't always transmitting. APRS is the most reliable; SSTV and voice happen at scheduled events. Check
@@ -261,6 +297,8 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 - Direwolf is configured with no transmitter.
 - Orbit data comes from [CelesTrak](https://celestrak.org), the active APRS frequency from
   [SatNOGS DB](https://db.satnogs.org), and ADS-B decoding from [readsb](https://github.com/wiedehopf/readsb).
+  The WDG Wars upload format follows [Muninn](https://github.com/Yggdrasil-AI-labs/adsb-to-wdgwars) and
+  [gungnir](https://github.com/Yggdrasil-AI-labs/gungnir).
 
 ## License
 

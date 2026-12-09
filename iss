@@ -4,6 +4,8 @@
   iss          status, next pass, APRS packets from recent passes
   iss log      follow the tracker's live log (Ctrl+C to stop)
   iss packets  every APRS packet heard, all passes
+  iss push     send the queued aircraft to WDG Wars now (it also sends on its own every 20 min)
+  iss wdgwars  check your WDG Wars API key (uploads nothing)
 """
 import csv, glob, json, os, pwd, subprocess, sys
 from datetime import datetime, timezone
@@ -47,6 +49,34 @@ def show_packet(p):
     print(f"  {p['utc_time']}  {p['frequency_mhz']:>8} MHz  {iss}  {B}{p['from_call']:<10}{X} "
           f"{(p.get('payload') or '')[:60]}")
 
+
+if len(sys.argv) > 1 and sys.argv[1] == "push":
+    import time
+    req = os.path.join(TRACKER, "wdgwars_push.request")
+    res = os.path.join(TRACKER, "wdgwars_push.result")
+    if sh("systemctl", "is-active", "iss-tracker") != "active":
+        sys.exit("The tracker isn't running (sudo systemctl start iss-tracker), so it can't push.")
+    try:
+        st = json.load(open(STATUS))
+        queued = st.get("wdgwars", {}).get("queued", "?")
+    except Exception:
+        queued = "?"
+    print(f"Pushing to WDG Wars ({queued} aircraft queued)...")
+    if os.path.exists(res):
+        os.remove(res)
+    open(req, "w").close()
+    for _ in range(180):                      # big queues go up in 500-plane batches
+        if os.path.exists(res):
+            r = json.load(open(res))
+            print(f"Result: {r.get('last_result')}")
+            print(f"Still queued: {r.get('queued')}   all-time new on WDG Wars: {r.get('total_imported')}")
+            sys.exit(0 if str(r.get('last_result', '')).startswith(('ok', 'nothing')) else 1)
+        time.sleep(1)
+    sys.exit("No answer from the tracker after 3 minutes (an upload may already be running); check 'iss log'.")
+
+if len(sys.argv) > 1 and sys.argv[1] == "wdgwars":
+    os.chdir(TRACKER)
+    os.execvp("python3", ["python3", os.path.join(TRACKER, "iss_tracker.py"), "--wdgwars-check"])
 
 if len(sys.argv) > 1 and sys.argv[1] == "log":
     os.execvp("journalctl", ["journalctl", "-u", "iss-tracker", "-f", "-n", "40", "-o", "cat"])
@@ -95,6 +125,12 @@ elif st.get("next_rise"):
     print(f"Next pass:     {local(st['next_rise'])}  (in {mins(st.get('seconds_to_rise'))}), "
           f"max {st.get('max_elevation_deg')}°")
 print(f"Aircraft:      {st.get('aircraft_now', 0)} now, {st.get('aircraft_today', 0)} today")
+w = st.get("wdgwars")
+if w:
+    note = "" if w.get("enabled") else f"  {Y}(no API key set: collecting only){X}"
+    print(f"WDG Wars:      {w.get('queued', 0)} aircraft queued{note}")
+    if w.get("last_result"):
+        print(f"               last upload: {w['last_result']}  ({local(w['last_upload']) if w.get('last_upload') else '?'})")
 if st.get("sstv_notice"):
     print(f"{Y}SSTV notice:   {st['sstv_notice']}{X}")
 
@@ -113,4 +149,4 @@ if recent:
         show_packet(p)
 elif not dirs:
     print("  No passes yet. Packets only come in while the ISS is overhead (a few 10-minute passes a day).")
-print("\n'iss log' = live log    'iss packets' = all packets")
+print("\n'iss log' = live log    'iss packets' = all packets    'iss push' = send planes to WDG Wars")

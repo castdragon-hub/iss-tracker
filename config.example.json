@@ -33,5 +33,11 @@
     "aircraft_json": "/run/readsb/aircraft.json",
     "log_interval_seconds": 60,
     "log_dir": "aircraft"
+  },
+  "wdgwars": {
+    "enabled": false,
+    "api_key": "",
+    "upload_minutes": 20,
+    "resend_hours": 24
   }
 }

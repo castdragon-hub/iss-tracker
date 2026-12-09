@@ -6,6 +6,7 @@
   iss packets  every APRS packet heard, all passes
   iss push     send the queued aircraft to WDG Wars now (it also sends on its own every 20 min)
   iss wdgwars  check your WDG Wars API key (uploads nothing)
+  iss email    email the latest pass report now (iss email all: every saved pass)
 """
 import csv, glob, json, os, pwd, subprocess, sys
 from datetime import datetime, timezone
@@ -78,6 +79,11 @@ if len(sys.argv) > 1 and sys.argv[1] == "wdgwars":
     os.chdir(TRACKER)
     os.execvp("python3", ["python3", os.path.join(TRACKER, "iss_tracker.py"), "--wdgwars-check"])
 
+if len(sys.argv) > 1 and sys.argv[1] == "email":
+    os.chdir(TRACKER)
+    flag = "--email-all" if sys.argv[2:3] == ["all"] else "--email-test"
+    os.execvp("python3", ["python3", os.path.join(TRACKER, "iss_tracker.py"), flag])
+
 if len(sys.argv) > 1 and sys.argv[1] == "log":
     os.execvp("journalctl", ["journalctl", "-u", "iss-tracker", "-f", "-n", "40", "-o", "cat"])
 
@@ -140,6 +146,10 @@ if w:
     print(f"WDG Wars:      {w.get('queued', 0)} aircraft queued{note}")
     if w.get("last_result"):
         print(f"               last upload: {w['last_result']}  ({local(w['last_upload']) if w.get('last_upload') else '?'})")
+e = st.get("email")
+if e and e.get("enabled"):
+    print(f"Email:         {e.get('queued', 0)} pass report(s) waiting"
+          + (f"   last: {e['last_result']}" if e.get("last_result") else ""))
 if st.get("sstv_notice"):
     print(f"{Y}SSTV notice:   {st['sstv_notice']}{X}")
 

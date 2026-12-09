@@ -56,7 +56,7 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git wget rtl-sdr alsa-uti
 
 # --------------------------------------------------------------------------- the tracker files
 step "Getting the tracker"
-RUNTIME_KEEP="config.json wdgwars_queue.json iss.tle aprs_freqs.json sstv_notice.json beep.wav direwolf-sdr.conf passes aircraft"
+RUNTIME_KEEP="config.json wdgwars_queue.json email_outbox.json iss.tle aprs_freqs.json sstv_notice.json beep.wav direwolf-sdr.conf passes aircraft"
 if [ -d "$DIR/.git" ]; then
   git -C "$DIR" fetch --depth 1 origin "$BRANCH"
   git -C "$DIR" checkout -q -B "$BRANCH" FETCH_HEAD

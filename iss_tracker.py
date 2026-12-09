@@ -36,6 +36,8 @@ import os
 import re
 import shutil
 import signal
+import smtplib
+import ssl
 import struct
 import subprocess
 import sys
@@ -45,6 +47,7 @@ import urllib.error
 import urllib.request
 import wave
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 
 from skyfield.api import EarthSatellite, load, wgs84
 
@@ -907,6 +910,166 @@ class SstvWatcher:
         return True
 
 
+# ---------------------------------------------------------------- email after each pass
+
+class PassEmailer:
+    """
+    Emails a report after every ISS pass: the packets heard (in the message and as CSV),
+    the pass summary, and any SSTV pictures. Passes are queued in email_outbox.json and
+    sent whenever the Pi is online, so passes heard in the car arrive once it's back on Wi-Fi.
+    """
+
+    OUTBOX = os.path.join(HERE, "email_outbox.json")
+    MAX_ATTACH = 20 * 1024 * 1024      # Gmail's limit is 25 MB per message
+
+    def __init__(self, cfg):
+        e = cfg.get("email", {})
+        self.enabled = bool(e.get("enabled"))
+        self.host = e.get("smtp_host", "smtp.gmail.com")
+        self.port = int(e.get("smtp_port", 465))
+        self.user = e.get("username", "")
+        self.password = (e.get("app_password") or "").replace(" ", "")
+        self.to = e.get("to") or self.user
+        self.only_heard = bool(e.get("only_when_packets_heard", False))
+        self.attach_audio = bool(e.get("attach_audio", False))
+        self.retry_s = 120
+        self.last_try = 0
+        self.last_result = ""
+        try:
+            with open(self.OUTBOX) as f:
+                self.outbox = json.load(f)
+        except Exception:
+            self.outbox = []
+        if self.enabled and not (self.user and self.password):
+            log("Email is enabled but email.username / email.app_password is empty; not sending.")
+            self.enabled = False
+
+    def _save(self):
+        with open(self.OUTBOX + ".tmp", "w") as f:
+            json.dump(self.outbox, f)
+        os.replace(self.OUTBOX + ".tmp", self.OUTBOX)
+
+    def queue(self, pass_dir, summary):
+        if not self.enabled:
+            return
+        if self.only_heard and not summary.get("packets_decoded") and not summary.get("sstv_images"):
+            return
+        if pass_dir not in self.outbox:
+            self.outbox.append(pass_dir)
+            self._save()
+        self.last_try = 0               # try right away
+
+    def tick(self):
+        if not (self.enabled and self.outbox) or time.time() - self.last_try < self.retry_s:
+            return
+        self.last_try = time.time()
+        pass_dir = self.outbox[0]
+        if not os.path.isdir(pass_dir):
+            self.outbox.pop(0)
+            self._save()
+            return
+        try:
+            self.send(pass_dir)
+            self.outbox.pop(0)
+            self._save()
+            self.last_result = f"sent {os.path.basename(pass_dir)} ({datetime.now():%a %b %d %I:%M %p})"
+            log(f"Emailed pass report: {os.path.basename(pass_dir)}")
+        except Exception as ex:          # offline (car) or a bad password: keep it and retry
+            self.last_result = f"waiting to send {len(self.outbox)} ({type(ex).__name__}: {ex})"[:200]
+
+    def build(self, pass_dir):
+        try:
+            with open(os.path.join(pass_dir, "summary.json")) as f:
+                s = json.load(f)
+        except Exception:
+            s = {}
+        rows = []
+        try:
+            with open(os.path.join(pass_dir, "packets.csv"), newline="") as f:
+                rows = list(csv.DictReader(f))
+        except Exception:
+            pass
+
+        def local(t):
+            try:
+                return datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ").replace(
+                    tzinfo=timezone.utc).astimezone().strftime("%a %b %d %I:%M:%S %p")
+            except Exception:
+                return t or "?"
+
+        via = sum(1 for r in rows if r.get("via_iss") == "yes")
+        images = s.get("sstv_images", [])
+        start = local(s.get("pass_start_utc"))
+        if images:
+            headline = f"{len(images)} SSTV picture(s)"
+        elif rows:
+            headline = f"{len(rows)} packet(s), {via} via ISS"
+        else:
+            headline = "no packets"
+        msg = EmailMessage()
+        short = start[:-6] + start[-3:] if start != "?" else ""      # drop the seconds
+        msg["Subject"] = f"ISS pass {short}: {headline}"
+        msg["From"] = self.user
+        msg["To"] = self.to
+
+        lines = [
+            f"ISS pass report ({os.path.basename(pass_dir)})",
+            "",
+            f"Start:          {start}",
+            f"End:            {local(s.get('pass_end_utc'))}",
+            f"Max elevation:  {s.get('max_elevation_deg', '?')} deg",
+            f"Mode:           {s.get('mode', '?')}   "
+            f"frequencies: {', '.join(f'{x} MHz' for x in s.get('frequencies_mhz', []))}",
+            f"Packets:        {len(rows)} decoded, {via} via ISS",
+            f"SSTV pictures:  {len(images)}",
+            f"Recordings:     {', '.join(s.get('recordings', [])) or 'none'}"
+            + ("" if self.attach_audio else "  (on the Pi, not attached)"),
+            f"Orbit data age: {s.get('orbit_data_age_days', '?')} days",
+            "",
+        ]
+        if rows:
+            lines.append("Packets heard:")
+            for r in rows:
+                lines.append(
+                    f"  {local(r.get('utc_time'))}  {r.get('frequency_mhz')} MHz  "
+                    f"{'via ISS' if r.get('via_iss') == 'yes' else 'direct '}  "
+                    f"el {r.get('iss_elevation_deg')} deg  {r.get('from_call')} > {r.get('path')}")
+                lines.append(f"      {r.get('payload', '').strip()}")
+        else:
+            lines.append("Nothing was decoded this pass. Low passes are often quiet, and the ISS")
+            lines.append("radio isn't always on or busy.")
+        lines += ["", "-- ISS tracker (github.com/castdragon-hub/iss-tracker)"]
+        msg.set_content("\n".join(lines))
+
+        size = 0
+        attach = [os.path.join(pass_dir, n) for n in ("summary.json", "packets.csv")]
+        attach += [os.path.join(pass_dir, n) for n in images]
+        if self.attach_audio:
+            attach += sorted(glob.glob(os.path.join(pass_dir, "recording_*.wav")))
+        for path in attach:
+            if not os.path.exists(path):
+                continue
+            n = os.path.getsize(path)
+            if size + n > self.MAX_ATTACH:
+                continue
+            size += n
+            kind = {"png": ("image", "png"), "wav": ("audio", "wav"), "csv": ("text", "csv"),
+                    "json": ("application", "json")}.get(path.rsplit(".", 1)[-1], ("application", "octet-stream"))
+            with open(path, "rb") as f:
+                msg.add_attachment(f.read(), maintype=kind[0], subtype=kind[1],
+                                   filename=os.path.basename(path))
+        return msg
+
+    def send(self, pass_dir):
+        msg = self.build(pass_dir)
+        with smtplib.SMTP_SSL(self.host, self.port, context=ssl.create_default_context(), timeout=30) as s:
+            s.login(self.user, self.password)
+            s.send_message(msg)
+
+    def status(self):
+        return {"enabled": self.enabled, "queued": len(self.outbox), "last_result": self.last_result}
+
+
 # ---------------------------------------------------------------- main loop
 
 def main():
@@ -930,6 +1093,7 @@ def main():
     if aircraft.enabled:
         aircraft.wdgwars = wdgwars      # queue planes even before a key is set; `iss push` sends them
     aircraft.resume()
+    emailer = PassEmailer(cfg)
     sstv_watch = SstvWatcher(cfg)
     doppler_on = cfg.get("doppler_correction", True)
     doppler_step = cfg.get("doppler_step_hz", 3000)
@@ -1027,6 +1191,7 @@ def main():
                     status["state"] = state
                     write_status(cfg, status)
                     last_summary = session.finish()
+                    emailer.queue(session.dir, last_summary)
                     session = None
                     state = "idle"
                     p = None
@@ -1047,6 +1212,9 @@ def main():
         status["aircraft_today"] = len(aircraft.seen_today)
         wdgwars.tick()
         status["wdgwars"] = wdgwars.status()
+        if state != "tracking":
+            emailer.tick()
+        status["email"] = emailer.status()
         status["state"] = state
         write_status(cfg, status)
         beacon.update(status)
@@ -1067,8 +1235,34 @@ def wdgwars_check():
         sys.exit(f"Key check failed (HTTP {status}): {resp.get('error') or resp}")
 
 
+def email_passes(send_all):
+    """--email-test: email the latest pass now.  --email-all: email every saved pass."""
+    cfg = load_config()
+    em = PassEmailer(cfg)
+    if not em.enabled:
+        sys.exit("Email isn't set up: set email.enabled, email.username and email.app_password in config.json.")
+    pdir = cfg["passes_dir"] if os.path.isabs(cfg["passes_dir"]) else os.path.join(HERE, cfg["passes_dir"])
+    dirs = sorted(d for d in glob.glob(os.path.join(pdir, "ISS_*")) if os.path.isdir(d))
+    if not dirs:
+        sys.exit("No passes saved yet.")
+    for d in (dirs if send_all else dirs[-1:]):
+        try:
+            em.send(d)
+            print(f"Sent {os.path.basename(d)} to {em.to}")
+        except smtplib.SMTPAuthenticationError:
+            sys.exit("Gmail refused the login: check email.username and email.app_password "
+                     "(it must be an app password, not your normal password).")
+        except Exception as ex:
+            sys.exit(f"Couldn't send {os.path.basename(d)}: {ex}")
+        if d in em.outbox:
+            em.outbox.remove(d)
+            em._save()
+
+
 if __name__ == "__main__":
     if "--wdgwars-check" in sys.argv:
         wdgwars_check()
+    elif "--email-test" in sys.argv or "--email-all" in sys.argv:
+        email_passes("--email-all" in sys.argv)
     else:
         main()

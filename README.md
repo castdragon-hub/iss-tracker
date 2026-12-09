@@ -215,6 +215,29 @@ Uploads use WDG Wars' signed JSON API (`POST https://wdgwars.pl/endpoint/upload/
 over the nonce and payload), in batches of 500. A busy server (429) or an offline Pi keeps the queue for the next
 try. ISS APRS packets are not sent; WDG Wars has no category for them.
 
+## Email after each pass
+
+The tracker can email you a report after every pass: start and end time, peak elevation, every packet heard
+(written out in the message), and `packets.csv`, `summary.json` and any SSTV pictures attached. Reports are queued
+in `email_outbox.json` and sent when the Pi is online, so passes heard in the car arrive once it's back on Wi-Fi.
+
+1. Make a Gmail app password: Google Account → Security → 2-Step Verification (must be on) → App passwords.
+2. In `config.json`:
+   ```
+   "email": {
+     "enabled": true,
+     "username": "you@gmail.com",
+     "app_password": "abcd efgh ijkl mnop",
+     "to": "",
+     "only_when_packets_heard": false,
+     "attach_audio": false
+   }
+   ```
+   `to` defaults to `username`. Set `only_when_packets_heard` to skip empty passes. `attach_audio` attaches the
+   pass recordings, up to about 20 MB in total (a 10-minute pass is usually larger than that).
+   Other mail providers: set `smtp_host` and `smtp_port` (SSL, usually 465).
+3. `sudo systemctl restart iss-tracker`, then `iss email` to send the latest pass as a test.
+
 ## Bluetooth beacon (WD-ISS)
 
 The Pi advertises itself over Bluetooth LE as **WD-ISS**. A [The Murder](https://github.com/castdragon-hub/the-murder)
@@ -306,7 +329,7 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 | `sd-install/` | Headless installer: `setup.sh` (first boot), `stage2.sh` (online part), `wifi.txt.example` |
 | `assets/` | Splash images for a status screen |
 
-At runtime the tracker also writes `iss.tle`, `aprs_freqs.json`, `sstv_notice.json`, `wdgwars_queue.json`,
+At runtime the tracker also writes `iss.tle`, `aprs_freqs.json`, `sstv_notice.json`, `wdgwars_queue.json`, `email_outbox.json`,
 `passes/` and `aircraft/` next to itself (all ignored by git).
 
 ## Notes

@@ -12,6 +12,7 @@ sstv_notice.json
 wdgwars_queue.json
 wdgwars_push.request
 wdgwars_push.result
+email_outbox.json
 passes/
 aircraft/
 

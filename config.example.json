@@ -39,5 +39,15 @@
     "api_key": "",
     "upload_minutes": 20,
     "resend_hours": 24
+  },
+  "email": {
+    "enabled": false,
+    "username": "",
+    "app_password": "",
+    "to": "",
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "only_when_packets_heard": false,
+    "attach_audio": false
   }
 }

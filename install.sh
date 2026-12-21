@@ -166,7 +166,7 @@ esac
 # A live map page at http://<pi>/iss/ (any browser on your network). lighttpd serves it;
 # the readsb/tar1090 install above already brings lighttpd, otherwise it's installed here.
 step "ISS web page (http://<pi>/iss/)"
-command -v lighttpd >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y lighttpd
+dpkg -s lighttpd >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y lighttpd
 sudo systemctl enable --now lighttpd >/dev/null 2>&1 || true
 WEB=/var/www/html/iss
 sudo mkdir -p "$WEB"

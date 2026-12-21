@@ -1,0 +1,9 @@
+#!/bin/sh
+# Opens a page in a full-window Chromium app window, replacing an older window of the same page.
+#   kiosk NAME URL
+NAME="$1"; URL="$2"
+BROWSER="$(command -v chromium || command -v chromium-browser)" || { echo "chromium not found" >&2; exit 1; }
+pkill -f "[c]hromium.*--user-data-dir=$HOME/.config/$NAME-screen( |\$)" 2>/dev/null
+exec "$BROWSER" --app="$URL" --start-maximized --ozone-platform-hint=auto \
+  --touch-events=enabled --noerrdialogs --disable-infobars --password-store=basic \
+  --no-first-run --user-data-dir="$HOME/.config/$NAME-screen" >/dev/null 2>&1

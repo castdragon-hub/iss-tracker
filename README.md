@@ -32,13 +32,14 @@ curl -sSL https://raw.githubusercontent.com/castdragon-hub/iss-tracker/main/inst
 
 It asks for your location (and, optionally, a [WDG Wars](#wdg-wars-aircraft-uploads) API key), then installs
 everything: packages, the tracker in `~/iss_tracker`, readsb with its live plane map, the sudoers lines for the
-beacon and ADS-B, the `iss` command and the service. Plug in the RTL-SDR and it's running.
+beacon and ADS-B, the `iss` command and the service, and the [ISS web page](#iss-web-page-and-touchscreen). On a Pi
+with a desktop it also offers to put the ISS page and plane map on an attached screen. Plug in the RTL-SDR and it's running.
 
 - **Update:** run the same line again. It keeps `config.json`, the WDG Wars queue and all logs, and adds any new
   settings.
 - **No keyboard** (scripted install): give the answers as variables, e.g.
   `curl -sSL .../install.sh | ISS_LAT=35.9 ISS_LON=-80.0 ISS_ELEV=280 ISS_ADSB=yes bash`
-  (also `WDGWARS_KEY`, `ISS_DIR`, `ISS_BRANCH`).
+  (also `ISS_SCREEN=yes|no`, `WDGWARS_KEY`, `ISS_DIR`, `ISS_BRANCH`).
 
 The two methods below do the same by hand.
 
@@ -295,6 +296,24 @@ doesn't trigger an alert. This is a text check, so treat the alert as a heads-up
 For the event, set `mode` to `sstv`. Some events use 437.825 MHz instead of 145.800. When that happens, change the
 `sstv` frequency in `MODE_FREQS` near the top of `iss_tracker.py`.
 
+## ISS web page and touchscreen
+
+The installer sets up a live page at `http://<pi>/iss/` that opens in any browser on your network: the ISS on a world
+map with its ground track and the area it can hear, the next pass (with a sky-path view while it's up), the last
+pass and the packets heard. `iss_web_export.py` (service `iss-web`) copies the tracker's status and pass history into
+`/var/www/html/iss` every few seconds; the page draws the ISS position itself from the orbit data. Map tiles come
+from Esri, so the browser needs internet access.
+
+**A screen on the Pi** (tested with a 5" 1024x600 HDMI touchscreen on a Pi 5 with the standard desktop): answer yes
+to the screen question, or run the installer with `ISS_SCREEN=yes`. You get:
+
+- **ISS Tracker** and **Plane Tracker** shortcuts on the desktop and in the menu (full-window Chromium app windows,
+  with bigger text and icons on the plane map for touch).
+- At login the plane map opens. Two minutes before each pass the ISS page takes over, and one minute after the pass
+  the plane map comes back (`screen/bin/screen-autoswitch`). Without the plane map, the ISS page opens at login.
+
+If taps land beside where you touch, add a `calibrationMatrix` for the touch device in `~/.config/labwc/rc.xml`.
+
 ## Status file (for a local screen)
 
 The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
@@ -328,6 +347,10 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 | `iss` | The `iss` status command |
 | `sd-install/` | Headless installer: `setup.sh` (first boot), `stage2.sh` (online part), `wifi.txt.example` |
 | `assets/` | Splash images for a status screen |
+| `iss_web_export.py`, `iss-web.service` | Feeds the ISS web page (`/var/www/html/iss`) |
+| `screen/web/` | The ISS web page (Leaflet 1.9.4 and satellite.js 5.0.0 included in `lib/`) |
+| `screen/bin/` | `iss-screen`, `plane-screen` (full-window pages), `kiosk`, `screen-autoswitch` |
+| `screen/desktop/` | Desktop / menu shortcut templates |
 
 At runtime the tracker also writes `iss.tle`, `aprs_freqs.json`, `sstv_notice.json`, `wdgwars_queue.json`, `email_outbox.json`,
 `passes/` and `aircraft/` next to itself (all ignored by git).

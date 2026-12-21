@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ISS Tracker
+Comment=Live ISS position, next pass and packets heard
+Exec=@BIN@/iss-screen
+Icon=weather-clear-night
+Terminal=false
+Categories=Network;

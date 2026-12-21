@@ -5,7 +5,7 @@
 #
 # Run it as your normal user (it uses sudo). Running it again updates the tracker and keeps
 # config.json, the queue and every log. Without a keyboard, set these instead of answering:
-#   ISS_LAT, ISS_LON, ISS_ELEV (metres), WDGWARS_KEY, ISS_ADSB=yes|no
+#   ISS_LAT, ISS_LON, ISS_ELEV (metres), WDGWARS_KEY, ISS_ADSB=yes|no, ISS_SCREEN=yes|no
 # e.g.  curl -sSL .../install.sh | ISS_LAT=35.9 ISS_LON=-80.0 ISS_ADSB=yes bash
 # Other options: ISS_DIR (default ~/iss_tracker), ISS_BRANCH (default main).
 
@@ -162,6 +162,71 @@ EOF
     ;;
 esac
 
+# --------------------------------------------------------------------------- ISS web page
+# A live map page at http://<pi>/iss/ (any browser on your network). lighttpd serves it;
+# the readsb/tar1090 install above already brings lighttpd, otherwise it's installed here.
+step "ISS web page (http://<pi>/iss/)"
+command -v lighttpd >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y lighttpd
+sudo systemctl enable --now lighttpd >/dev/null 2>&1 || true
+WEB=/var/www/html/iss
+sudo mkdir -p "$WEB"
+sudo cp -r "$DIR/screen/web/." "$WEB/"
+sudo chown -R "$USER_NAME:" "$WEB"
+chmod +x "$DIR/iss_web_export.py"
+sed -e "s|User=pi|User=$USER_NAME|" -e "s|/home/pi/iss_tracker|$DIR|g" "$DIR/iss-web.service" \
+  | sudo tee /etc/systemd/system/iss-web.service >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable iss-web >/dev/null 2>&1
+sudo systemctl restart iss-web
+
+# --------------------------------------------------------------------------- touchscreen / desktop
+# Pis with a desktop: menu + desktop shortcuts for the ISS page and plane map, open one at login,
+# and switch to the ISS page 2 minutes before each pass (back to the plane map after).
+HAS_DESKTOP=no
+if command -v chromium >/dev/null || command -v chromium-browser >/dev/null; then
+  if [ -d /usr/share/xsessions ] || [ -d /usr/share/wayland-sessions ]; then HAS_DESKTOP=yes; fi
+fi
+SCREEN="${ISS_SCREEN:-}"
+if [ -z "$SCREEN" ]; then
+  if [ "$HAS_DESKTOP" = yes ]; then
+    SCREEN="$(ask 'Show the ISS page (and plane map) on a screen attached to this Pi? yes/no' yes)"
+  else SCREEN=no; fi
+fi
+case "$SCREEN" in
+  y|Y|yes|YES|Yes)
+    step "Screen: shortcuts, open at login, switch to the ISS page for passes"
+    [ "$HAS_DESKTOP" = yes ] || warn "No desktop + Chromium found; installing the shortcuts anyway."
+    BIN="$DIR/screen/bin"
+    chmod +x "$BIN"/*
+    HAVE_MAP=no; [ -d /usr/local/share/tar1090/html ] && HAVE_MAP=yes
+    mkdir -p "$HOME/.local/share/applications" "$HOME/.config/autostart"
+    DESK="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+    for f in iss-tracker plane-tracker; do
+      [ "$f" = plane-tracker ] && [ "$HAVE_MAP" = no ] && continue
+      sed "s|@BIN@|$BIN|" "$DIR/screen/desktop/$f.desktop" > "$HOME/.local/share/applications/$f.desktop"
+      if [ -d "$DESK" ]; then
+        cp "$HOME/.local/share/applications/$f.desktop" "$DESK/"
+        chmod +x "$DESK/$f.desktop"
+      fi
+    done
+    # what opens at login: the plane map if there is one (the ISS page takes over for passes),
+    # otherwise the ISS page itself
+    if [ "$HAVE_MAP" = yes ]; then
+      HOME_SCREEN=plane-screen
+      printf '[Desktop Entry]\nType=Application\nName=Screen auto-switch (ISS passes)\nExec=%s/screen-autoswitch\nNoDisplay=true\n' \
+        "$BIN" > "$HOME/.config/autostart/screen-autoswitch.desktop"
+    else
+      HOME_SCREEN=iss-screen
+      rm -f "$HOME/.config/autostart/screen-autoswitch.desktop"
+    fi
+    rm -f "$HOME/.config/autostart/plane-screen.desktop" "$HOME/.config/autostart/iss-screen.desktop"
+    printf '[Desktop Entry]\nType=Application\nName=ISS screen at login\nExec=%s/%s\nNoDisplay=true\n' \
+      "$BIN" "$HOME_SCREEN" > "$HOME/.config/autostart/$HOME_SCREEN.desktop"
+    echo "At login: $HOME_SCREEN$([ "$HAVE_MAP" = yes ] && echo ', ISS page for each pass')."
+    ;;
+  *) echo "No screen setup (run again with ISS_SCREEN=yes to add it).";;
+esac
+
 # --------------------------------------------------------------------------- permissions
 step "Permissions (radio, audio, Bluetooth beacon)"
 sudo usermod -aG plugdev,audio,bluetooth "$USER_NAME"
@@ -203,6 +268,7 @@ cat <<EOF
   iss            status, next pass, packets heard
   iss log        live log
   iss push       send queued aircraft to WDG Wars now
+  ISS page       http://$(hostname).local/iss/   (or http://${IP:-<pi-address>}/iss/)
   Plane map      http://$(hostname).local/tar1090   (or http://${IP:-<pi-address>}/tar1090)
   Settings       $CFG  (then: sudo systemctl restart iss-tracker)
   Update later   run this installer again

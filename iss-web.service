@@ -1,0 +1,12 @@
+[Unit]
+Description=ISS web page data export (feeds http://<pi>/iss/)
+After=iss-tracker.service
+
+[Service]
+User=pi
+ExecStart=/usr/bin/python3 /home/pi/iss_tracker/iss_web_export.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

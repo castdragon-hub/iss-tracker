@@ -5,3 +5,5 @@
 iss text eol=lf
 *.example text eol=lf
 *.png binary
+screen/bin/* text eol=lf
+*.desktop text eol=lf

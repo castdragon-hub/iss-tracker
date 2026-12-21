@@ -3,7 +3,9 @@
 #   kiosk NAME URL
 NAME="$1"; URL="$2"
 BROWSER="$(command -v chromium || command -v chromium-browser)" || { echo "chromium not found" >&2; exit 1; }
+# Wayland desktops (Pi OS Bookworm and later); X11 otherwise
+if [ -n "$WAYLAND_DISPLAY" ]; then PLATFORM=wayland; else PLATFORM=x11; fi
 pkill -f "[c]hromium.*--user-data-dir=$HOME/.config/$NAME-screen( |\$)" 2>/dev/null
-exec "$BROWSER" --app="$URL" --start-maximized --ozone-platform-hint=auto \
+exec "$BROWSER" --app="$URL" --start-maximized --ozone-platform=$PLATFORM \
   --touch-events=enabled --noerrdialogs --disable-infobars --password-store=basic \
   --no-first-run --user-data-dir="$HOME/.config/$NAME-screen" >/dev/null 2>&1

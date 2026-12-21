@@ -311,6 +311,11 @@ to the screen question, or run the installer with `ISS_SCREEN=yes`. You get:
   with bigger text and icons on the plane map for touch).
 - At login the plane map opens. Two minutes before each pass the ISS page takes over, and one minute after the pass
   the plane map comes back (`screen/bin/screen-autoswitch`). Without the plane map, the ISS page opens at login.
+- **A video of every pass** (`screen/bin/pass-recorder`): the screen is recorded from 2 minutes before rise to
+  1 minute after set, and the pass's radio recordings are added as the soundtrack, each at the moment it was heard.
+  It's saved as `passes/ISS_<time>_<mode>/ISS_<time>_screen.mp4` (about 15 to 25 MB; it isn't added to the zip or the
+  email). Uses wf-recorder, so it needs the standard Wayland desktop. Log: `passes/.screen_tmp/recorder.log`.
+  Skip it with `ISS_RECORD=no`.
 
 If taps land beside where you touch, add a `calibrationMatrix` for the touch device in `~/.config/labwc/rc.xml`.
 
@@ -349,7 +354,7 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 | `assets/` | Splash images for a status screen |
 | `iss_web_export.py`, `iss-web.service` | Feeds the ISS web page (`/var/www/html/iss`) |
 | `screen/web/` | The ISS web page (Leaflet 1.9.4 and satellite.js 5.0.0 included in `lib/`) |
-| `screen/bin/` | `iss-screen`, `plane-screen` (full-window pages), `kiosk`, `screen-autoswitch` |
+| `screen/bin/` | `iss-screen`, `plane-screen` (full-window pages), `kiosk`, `screen-autoswitch`, `pass-recorder` |
 | `screen/desktop/` | Desktop / menu shortcut templates |
 
 At runtime the tracker also writes `iss.tle`, `aprs_freqs.json`, `sstv_notice.json`, `wdgwars_queue.json`, `email_outbox.json`,

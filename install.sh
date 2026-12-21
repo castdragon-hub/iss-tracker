@@ -5,7 +5,8 @@
 #
 # Run it as your normal user (it uses sudo). Running it again updates the tracker and keeps
 # config.json, the queue and every log. Without a keyboard, set these instead of answering:
-#   ISS_LAT, ISS_LON, ISS_ELEV (metres), WDGWARS_KEY, ISS_ADSB=yes|no, ISS_SCREEN=yes|no
+#   ISS_LAT, ISS_LON, ISS_ELEV (metres), WDGWARS_KEY, ISS_ADSB=yes|no, ISS_SCREEN=yes|no,
+#   ISS_RECORD=yes|no (screen video of each pass; default yes with the screen)
 # e.g.  curl -sSL .../install.sh | ISS_LAT=35.9 ISS_LON=-80.0 ISS_ADSB=yes bash
 # Other options: ISS_DIR (default ~/iss_tracker), ISS_BRANCH (default main).
 
@@ -223,6 +224,17 @@ case "$SCREEN" in
     printf '[Desktop Entry]\nType=Application\nName=ISS screen at login\nExec=%s/%s\nNoDisplay=true\n' \
       "$BIN" "$HOME_SCREEN" > "$HOME/.config/autostart/$HOME_SCREEN.desktop"
     echo "At login: $HOME_SCREEN$([ "$HAVE_MAP" = yes ] && echo ', ISS page for each pass')."
+    # video of the screen for every pass, saved in the pass folder (ISS_RECORD=no to skip)
+    case "${ISS_RECORD:-yes}" in
+      y|Y|yes|YES|Yes)
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y wf-recorder ffmpeg >/dev/null \
+          || warn "wf-recorder/ffmpeg install failed; pass videos stay off."
+        printf '[Desktop Entry]\nType=Application\nName=ISS pass screen recorder\nExec=%s/pass-recorder\nNoDisplay=true\n' \
+          "$BIN" > "$HOME/.config/autostart/pass-recorder.desktop"
+        echo "Each pass is recorded to passes/ISS_<time>_<mode>/ISS_<time>_screen.mp4"
+        ;;
+      *) rm -f "$HOME/.config/autostart/pass-recorder.desktop";;
+    esac
     ;;
   *) echo "No screen setup (run again with ISS_SCREEN=yes to add it).";;
 esac

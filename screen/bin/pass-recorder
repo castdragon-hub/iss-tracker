@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Records the screen during every ISS pass and saves it as a video in the pass folder:
+    passes/ISS_<rise>_<mode>/ISS_<rise>_screen.mp4
+Recording starts 2 minutes before the ISS rises (when screen-autoswitch shows the ISS page)
+and stops 1 minute after it sets. The pass's radio recordings are then added as the
+soundtrack, each placed at the moment it was recorded.
+
+Needs a Wayland desktop session (run it from autostart), wf-recorder and ffmpeg."""
+import glob, json, os, signal, subprocess, sys, time, urllib.request
+from datetime import datetime, timezone
+
+LEAD_S, AFTER_S = 120, 60
+FPS = 15
+HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+
+def log(msg):
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(os.path.join(passes_dir(), ".screen_tmp", "recorder.log"), "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def passes_dir():
+    try:
+        with open(os.path.join(HERE, "config.json")) as f:
+            d = json.load(f).get("passes_dir", "passes")
+    except Exception:
+        d = "passes"
+    return d if os.path.isabs(d) else os.path.join(HERE, d)
+
+
+def status():
+    with urllib.request.urlopen("http://localhost/iss/status.json", timeout=5) as r:
+        return json.load(r)
+
+
+def ts(iso):
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+
+
+def probe_duration(path):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "csv=p=0", path], capture_output=True, text=True, timeout=30)
+        return float(out.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def wav_start(path):
+    """When a recording began: its creation time, or last write minus its length."""
+    st = os.stat(path)
+    try:
+        out = subprocess.run(["stat", "-c", "%W", path], capture_output=True, text=True)
+        born = int(out.stdout.strip())
+        if born > 0:
+            return float(born)
+    except Exception:
+        pass
+    return st.st_mtime - probe_duration(path)
+
+
+def finish(raw, rec_start, rise_iso, mode):
+    """Waits for the tracker to finish the pass, then writes the final video with sound."""
+    stamp = datetime.fromisoformat(rise_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
+    stamp = stamp.strftime("%Y%m%d_%H%MZ")
+    pdir = None
+    for _ in range(120):                      # up to 10 minutes for decoding/processing
+        cands = sorted(glob.glob(os.path.join(passes_dir(), f"ISS_{stamp}_{mode or '*'}")))
+        cands = [c for c in cands if os.path.isdir(c)]
+        if cands and os.path.exists(os.path.join(cands[0], "summary.json")):
+            pdir = cands[0]
+            break
+        time.sleep(5)
+    if pdir is None:
+        pdir = os.path.join(passes_dir(), f"ISS_{stamp}_screen")
+        os.makedirs(pdir, exist_ok=True)
+        log(f"pass folder not found; saving in {pdir}")
+    out = os.path.join(pdir, f"ISS_{stamp}_screen.mp4")
+    wavs = sorted(glob.glob(os.path.join(pdir, "recording_*.wav")))
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", raw]
+    if wavs:
+        parts = []
+        for i, w in enumerate(wavs, 1):
+            cmd += ["-i", w]
+            delay = max(0, int((wav_start(w) - rec_start) * 1000))
+            parts.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=mono,adelay={delay}[a{i}]")
+        mix = "".join(f"[a{i}]" for i in range(1, len(wavs) + 1))
+        parts.append(f"{mix}amix=inputs={len(wavs)}:normalize=0:duration=longest,apad[a]")
+        cmd += ["-filter_complex", ";".join(parts), "-map", "0:v", "-map", "[a]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "96k", "-shortest"]
+    else:
+        cmd += ["-c", "copy"]
+    cmd += ["-movflags", "+faststart", out]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0 and os.path.exists(out):
+        os.remove(raw)
+        log(f"saved {out} ({os.path.getsize(out) // 1024} KB, {len(wavs)} recordings)")
+    else:
+        os.replace(raw, out)                  # keep the silent video rather than nothing
+        log(f"adding sound failed ({r.stderr.strip()[-200:]}); saved silent {out}")
+
+
+def main():
+    tmpdir = os.path.join(passes_dir(), ".screen_tmp")
+    os.makedirs(tmpdir, exist_ok=True)
+    rec = None                                # (process, raw file, start time, rise, set, mode)
+    done_rise = None
+    while True:
+        try:
+            now = time.time()
+            if rec is None:
+                s = status()
+                rise, sett = s.get("next_rise"), s.get("next_set")
+                if rise and sett and rise != done_rise and (
+                        s.get("state") == "tracking" or ts(rise) - LEAD_S <= now < ts(sett)):
+                    raw = os.path.join(tmpdir, f"{int(now)}.mp4")
+                    p = subprocess.Popen(
+                        ["wf-recorder", "-y", "-r", str(FPS), "-c", "libx264",
+                         "-p", "preset=veryfast", "-p", "crf=24", "-x", "yuv420p", "-f", raw],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    rec = (p, raw, now, rise, sett, s.get("mode"))
+                    log(f"recording pass rising {rise}")
+            else:
+                p, raw, start, rise, sett, mode = rec
+                if now >= ts(sett) + AFTER_S or p.poll() is not None:
+                    if p.poll() is None:
+                        p.send_signal(signal.SIGINT)
+                        try:
+                            p.wait(timeout=30)
+                        except subprocess.TimeoutExpired:
+                            p.kill()
+                    rec, done_rise = None, rise
+                    log("pass over; stopped recording")
+                    if os.path.exists(raw) and os.path.getsize(raw) > 0:
+                        finish(raw, start, rise, mode)
+                    else:
+                        log("wf-recorder wrote nothing (is this a Wayland session?)")
+        except Exception as e:
+            log(f"error: {e}")
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    main()

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Plane Tracker
+Comment=Live aircraft map (tar1090)
+Exec=@BIN@/plane-screen
+Icon=applications-internet
+Terminal=false
+Categories=Network;

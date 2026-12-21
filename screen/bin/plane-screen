@@ -1,0 +1,3 @@
+#!/bin/sh
+# Plane map (tar1090), full window, with bigger text and icons for a small touchscreen
+exec "$(dirname "$(readlink -f "$0")")/kiosk" plane "http://localhost/tar1090/?scale=1.35&iconScale=1.3"

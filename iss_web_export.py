@@ -6,6 +6,7 @@ import csv, glob, json, os, shutil, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = "/var/www/html/iss"
+WATERFALL = "/dev/shm/iss_waterfall.json"   # written by waterfall_tap.py during a pass
 
 
 def write(name, data):
@@ -71,6 +72,9 @@ def export_history():
 
 def main():
     os.makedirs(OUT, exist_ok=True)
+    link = os.path.join(OUT, "waterfall.json")
+    if not os.path.islink(link):
+        os.symlink(WATERFALL, link)
     last_hist = 0
     while True:
         export_status(status_file())

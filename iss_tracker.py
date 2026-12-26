@@ -56,6 +56,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 TLE_PATH = os.path.join(HERE, "iss.tle")
 BEEP_PATH = os.path.join(HERE, "beep.wav")
 DIREWOLF_CONF = os.path.join(HERE, "direwolf-sdr.conf")
+WATERFALL_TAP = os.path.join(HERE, "waterfall_tap.py")
 ISS_NORAD_ID = 25544
 TLE_URL = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={ISS_NORAD_ID}&FORMAT=tle"
 
@@ -294,6 +295,18 @@ class PassSession:
 
     # -- radio
 
+    def receiver_cmd(self, dev, tune_hz, rate, gain, squelch, audio):
+        """rtl_fm command that outputs FM audio. With the waterfall on, rtl_fm sends raw I/Q and
+        waterfall_tap.py makes the same audio from it while feeding the web page's waterfall."""
+        aprs = audio == "aprs"
+        # squelch works on the audio inside rtl_fm, so a squelched voice pass has no waterfall
+        if self.cfg.get("waterfall", True) and not squelch and os.path.exists(WATERFALL_TAP):
+            opts = "--dc" if aprs else "--deemp --double"
+            return (f"rtl_fm -d {dev} -f {tune_hz} -M raw -s {rate} -g {gain} - "
+                    f"| '{sys.executable}' '{WATERFALL_TAP}' --rate {rate} --freq {tune_hz} {opts}")
+        opts = "-l 0 -E dc" if aprs else f"-r 48k -l {squelch} -E deemp"
+        return f"rtl_fm -d {dev} -f {tune_hz} -M fm -s {rate} -g {gain} {opts} -"
+
     def switch_to_next_frequency(self):
         """Used by aprs_both halfway through the pass."""
         i = self.freqs.index(self.freq)
@@ -320,7 +333,7 @@ class PassSession:
             self.segment += 1
             self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz_{self.segment:02d}.wav")
             cmd = (
-                f"rtl_fm -d {dev} -f {tune_hz} -M fm -s {rate} -g {gain} -l 0 -E dc - "
+                f"{self.receiver_cmd(dev, tune_hz, rate, gain, 0, 'aprs')} "
                 f"| tee >(sox -q -t raw -r {rate} -e signed -b 16 -c 1 - '{self.wav}') "
                 f"| direwolf -c '{DIREWOLF_CONF}' -r {rate} -t 0 -q hd -"
             )
@@ -334,9 +347,16 @@ class PassSession:
             if not self.wav:   # SSTV/voice: one continuous recording, no retuning
                 self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz.wav")
             play = "| aplay -q -r 48000 -f S16_LE -t raw -c 1" if r.get("play_audio", True) else "> /dev/null"
+            squelch = sq if self.mode == "voice" else 0
+            rate = r["sample_rate"]
+            # the tap doubles 24k to the 48k the recorder expects; other rates use rtl_fm alone
+            if str(rate).lower() in ("24k", "24000"):
+                source = self.receiver_cmd(dev, tune_hz, 24000, gain, squelch, "audio")
+            else:
+                source = (f"rtl_fm -d {dev} -f {tune_hz} -M fm -s {rate} -r 48k "
+                          f"-g {gain} -l {squelch} -E deemp -")
             cmd = (
-                f"rtl_fm -d {dev} -f {tune_hz} -M fm -s {r['sample_rate']} -r 48k "
-                f"-g {gain} -l {sq if self.mode == 'voice' else 0} -E deemp - "
+                f"{source} "
                 f"| tee >(sox -q -t raw -r 48000 -e signed -b 16 -c 1 - '{self.wav}') {play}"
             )
             self.proc = subprocess.Popen(["bash", "-c", cmd], start_new_session=True)

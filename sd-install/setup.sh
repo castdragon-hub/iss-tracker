@@ -43,7 +43,7 @@ echo "user=$U home=$H"
 
 # --- tracker files ---
 mkdir -p "$DEST"
-for f in iss_tracker.py README.md iss-tracker.service config.example.json; do
+for f in iss_tracker.py waterfall_tap.py README.md iss-tracker.service config.example.json; do
   cp -f "$SRC/$f" "$DEST/$f"
 done
 [ -d "$SRC/assets" ] && cp -rf "$SRC/assets" "$DEST/"

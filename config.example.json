@@ -12,6 +12,7 @@
   "keep_recordings": true,
   "doppler_correction": true,
   "doppler_step_hz": 3000,
+  "waterfall": true,
   "bluetooth_beacon": true,
   "beacon_name": "WD-ISS",
   "sstv_event_alerts": true,

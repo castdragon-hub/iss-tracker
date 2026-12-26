@@ -41,6 +41,14 @@
   #overlay { position:absolute; left:8px; bottom:8px; z-index:500; background:rgba(11,16,32,.85);
              border:1px solid var(--line); border-radius:8px; padding:6px 10px; font-variant-numeric:tabular-nums; }
   #overlay b { color:var(--accent); }
+  #wf { display:none; position:absolute; left:0; right:0; bottom:0; z-index:600; background:var(--bg);
+        border-top:1px solid var(--line); padding:6px 8px 4px; }
+  #wf canvas { display:block; width:100%; height:200px; background:#050814; }
+  #wfAxis { display:flex; justify-content:space-between; font-size:11px; color:var(--dim); font-variant-numeric:tabular-nums; margin-top:2px; }
+  #wf { height:244px; }
+  .wfon #wf { display:block; }
+  .wfon #map { height:calc(100% - 244px); }
+  .wfon #overlay { bottom:252px; }
   @media (max-width: 760px) {
     html, body { overflow:auto; }
     #wrap { grid-template-columns:1fr; grid-template-rows: 55vh auto; height:auto; }
@@ -53,6 +61,11 @@
   <div style="position:relative">
     <div id="map"></div>
     <div id="overlay">ISS <b id="ll">—</b> &nbsp; alt <b id="alt">—</b> km &nbsp; <b id="spd">—</b> km/s</div>
+    <div id="wf">
+      <div class="h"><span>Radio waterfall</span><span id="wfFreq"></span></div>
+      <canvas id="wfCanvas" width="256" height="200"></canvas>
+      <div id="wfAxis"><span></span><span></span><span></span><span></span><span></span></div>
+    </div>
   </div>
   <div id="side">
     <div class="card">
@@ -214,6 +227,11 @@ async function loadStatus() {
     homeMarker = L.circleMarker([home.lat, home.lon], { radius:5, color:'#66e08a', fillColor:'#66e08a', fillOpacity:1 })
       .bindTooltip('Home receiver').addTo(map);
   }
+  if (!home && s.iss_elevation_deg != null) {      // no finished pass since the tracker started
+    $('el').textContent = s.iss_elevation_deg.toFixed(1) + '°';
+    $('az').textContent = s.iss_azimuth_deg.toFixed(0) + '° ' + compass(s.iss_azimuth_deg);
+    $('rng').textContent = Math.round(s.iss_distance_km).toLocaleString();
+  }
   $('air').textContent = `${s.aircraft_now ?? '—'} / ${s.aircraft_today ?? '—'}`;
   const w = s.wdgwars || {};
   $('wdg').textContent = w.enabled ? (w.last_result || '').split(':')[0] + (w.queued ? ` · ${w.queued} queued` : '') : 'off';
@@ -244,7 +262,61 @@ async function loadHistory() {
   }).join('') || 'No passes yet.';
 }
 
-loadTLE(); loadStatus(); loadHistory();
+// ---- radio waterfall (only while a pass is being recorded; newest row at the top)
+const wfC = $('wfCanvas'), wfX = wfC.getContext('2d');
+const wfRamp = (() => {          // dark -> blue -> cyan -> white
+  const stops = [[0,5,8,20],[.3,18,52,110],[.6,79,195,247],[.85,255,240,150],[1,255,255,255]], out = [];
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255, k = Math.max(1, stops.findIndex(s => s[0] >= t)), a = stops[k-1], b = stops[k];
+    const f = (t - a[0]) / (b[0] - a[0]);
+    out.push([1,2,3].map(j => Math.round(a[j] + (b[j] - a[j]) * f)));
+  }
+  return out;
+})();
+let wfId = null, wfSeq = 0, wfLast = 0, wfFirst = true;
+
+function wfRow(colour) {         // push everything down one line, then draw the new top line
+  wfX.drawImage(wfC, 0, 0, wfC.width, wfC.height - 1, 0, 1, wfC.width, wfC.height - 1);
+  const img = wfX.createImageData(wfC.width, 1);
+  for (let x = 0; x < wfC.width; x++) { img.data.set(colour(x), x * 4); img.data[x * 4 + 3] = 255; }
+  wfX.putImageData(img, 0, 0);
+}
+
+async function loadWaterfall() {
+  let w = null;
+  try {
+    const r = await fetch('waterfall.json', {cache:'no-store'});
+    if (r.ok) w = await r.json();
+  } catch (e) {}
+  if (w && (w.id !== wfId || w.seq > wfSeq)) {
+    const retuned = w.id !== wfId;
+    let fresh = retuned ? w.seq : w.seq - wfSeq;
+    // first look after opening the page: the file may be left over from an old pass
+    if (wfFirst) fresh = 0;
+    if (retuned && !wfFirst && wfLast) wfRow(() => [138, 151, 189]);      // grey line = radio retuned
+    if (retuned) {
+      const mhz = hz => (hz / 1e6).toFixed(3);
+      $('wfFreq').textContent = `${(w.freq_hz / 1e6).toFixed(4)} MHz`;
+      [...$('wfAxis').children].forEach((el, i) => el.textContent = mhz(w.freq_hz + (i / 4 - .5) * w.span_hz));
+    }
+    if (fresh) w.rows.slice(-fresh).forEach(b64 => {
+      const v = atob(b64);
+      wfRow(x => wfRamp[v.charCodeAt(x)]);
+    });
+    wfId = w.id; wfSeq = w.seq;
+    if (fresh) wfLast = Date.now();
+  }
+  wfFirst = false;
+  const on = wfLast && Date.now() - wfLast < 60000;                       // stays up 1 min after the pass
+  if (!on && wfLast) { wfLast = 0; wfX.clearRect(0, 0, wfC.width, wfC.height); }
+  if (document.body.classList.contains('wfon') !== !!on) {
+    document.body.classList.toggle('wfon', !!on);
+    map.invalidateSize();        // the map gives up the space the waterfall takes
+  }
+  setTimeout(loadWaterfall, on ? 400 : 2000);
+}
+
+loadTLE(); loadStatus(); loadHistory(); loadWaterfall();
 setInterval(tick, 1000);
 setInterval(loadStatus, 5000);
 setInterval(loadHistory, 60000);

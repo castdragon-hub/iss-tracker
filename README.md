@@ -148,6 +148,7 @@ that in mind before you share them.
 | `radio.play_audio` | Play SSTV/voice audio through the speaker while recording. |
 | `keep_recordings` | Set to false to delete the WAV after packets or a picture were decoded, to save space. |
 | `doppler_correction`, `doppler_step_hz` | APRS retuning, see below. |
+| `waterfall` | Live radio waterfall on the [ISS web page](#iss-web-page-and-touchscreen) during a pass (default true). It also removes a false centre signal that `rtl_fm` adds, which hides weak packets, so leave it on. |
 | `hooks.before_pass` / `after_pass` | Commands to run when the RTL-SDR is taken over and handed back, if something else uses it, e.g. `sudo systemctl stop my-scanner`. |
 | `bluetooth_beacon`, `beacon_name` | The WD-ISS beacon (name up to 8 characters). |
 | `sstv_event_alerts`, `sstv_check_hours` | SSTV event alerts, see below. |
@@ -304,6 +305,12 @@ pass and the packets heard. `iss_web_export.py` (service `iss-web`) copies the t
 `/var/www/html/iss` every few seconds; the page draws the ISS position itself from the orbit data. Map tiles come
 from Esri, so the browser needs internet access.
 
+**Radio waterfall:** while a pass is being recorded, a live waterfall opens under the map. It shows the radio signal
+around the tuned frequency (24 kHz wide on 145 MHz, 48 kHz on 437 MHz), newest at the top. A grey line marks each
+Doppler retune or frequency change. `waterfall_tap.py` makes it from the same samples as the recording: `rtl_fm` sends
+raw I/Q, and the tap does the FM demodulation for the recorder and decoder. The data stays in RAM
+(`/dev/shm/iss_waterfall.json`). Turn it off with `"waterfall": false`. A voice pass with squelch on has no waterfall.
+
 **A screen on the Pi** (tested with a 5" 1024x600 HDMI touchscreen on a Pi 5 with the standard desktop): answer yes
 to the screen question, or run the installer with `ISS_SCREEN=yes`. You get:
 
@@ -352,6 +359,7 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 | `iss` | The `iss` status command |
 | `sd-install/` | Headless installer: `setup.sh` (first boot), `stage2.sh` (online part), `wifi.txt.example` |
 | `assets/` | Splash images for a status screen |
+| `waterfall_tap.py` | FM demodulation + live waterfall data during a pass |
 | `iss_web_export.py`, `iss-web.service` | Feeds the ISS web page (`/var/www/html/iss`) |
 | `screen/web/` | The ISS web page (Leaflet 1.9.4 and satellite.js 5.0.0 included in `lib/`) |
 | `screen/bin/` | `iss-screen`, `plane-screen` (full-window pages), `kiosk`, `screen-autoswitch`, `pass-recorder` |

@@ -1,3 +1,3 @@
 #!/bin/sh
-# ISS live page, full window
-exec "$(dirname "$(readlink -f "$0")")/kiosk" iss "http://localhost/iss/"
+# ISS live page, full window. The changing ?v= makes the browser load the installed page, never an old saved copy.
+exec "$(dirname "$(readlink -f "$0")")/kiosk" iss "http://localhost/iss/?v=$(date +%s)"

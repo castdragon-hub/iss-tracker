@@ -131,6 +131,7 @@ for k in added: cur[k] = ex[k]
 if added:
     json.dump(cur, open(sys.argv[2], "w"), indent=2); print("Added new settings:", ", ".join(added))
 EOF
+  chmod 600 "$CFG"   # it can hold an API key and an email app password
 fi
 
 # --------------------------------------------------------------------------- ADS-B (readsb)
@@ -258,7 +259,7 @@ sudo modprobe -r dvb_usb_rtl28xxu 2>/dev/null || true
 
 # --------------------------------------------------------------------------- service + iss command
 step "Starting the tracker service"
-sudo install -m 755 "$DIR/iss" /usr/local/bin/iss
+sudo ln -sfn "$DIR/iss" /usr/local/bin/iss
 sed -e "s|User=pi|User=$USER_NAME|" -e "s|/home/pi/iss_tracker|$DIR|g" "$DIR/iss-tracker.service" \
   | sudo tee /etc/systemd/system/iss-tracker.service >/dev/null
 sudo systemctl daemon-reload

@@ -43,7 +43,7 @@ echo "user=$U home=$H"
 
 # --- tracker files ---
 mkdir -p "$DEST"
-for f in iss_tracker.py waterfall_tap.py README.md iss-tracker.service config.example.json; do
+for f in iss iss_tracker.py waterfall_tap.py README.md iss-tracker.service config.example.json; do
   cp -f "$SRC/$f" "$DEST/$f"
 done
 [ -d "$SRC/assets" ] && cp -rf "$SRC/assets" "$DEST/"
@@ -53,9 +53,10 @@ if [ ! -f "$DEST/config.json" ]; then
   if [ -f "$SRC/config.json" ]; then cp "$SRC/config.json" "$DEST/config.json"
   else cp "$SRC/config.example.json" "$DEST/config.json"; echo "WARNING: no config.json on the card; set latitude/longitude in $DEST/config.json"; fi
 fi
-chmod 755 "$DEST/iss_tracker.py"
+chmod 755 "$DEST/iss_tracker.py" "$DEST/iss"
+chmod 600 "$DEST/config.json"   # it can hold an API key and an email app password
 chown -R "$U:$U" "$DEST"
-install -m 755 "$SRC/iss" /usr/local/bin/iss
+ln -sfn "$DEST/iss" /usr/local/bin/iss
 
 # --- SSH: enable the server; install keys if provided ---
 mkdir -p /etc/systemd/system/multi-user.target.wants

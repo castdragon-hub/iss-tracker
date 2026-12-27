@@ -11,9 +11,17 @@
 import csv, glob, json, os, pwd, subprocess, sys
 from datetime import datetime, timezone
 
-HOME = pwd.getpwuid(1000).pw_dir
-TRACKER = os.path.join(HOME, "iss_tracker")
-STATUS = "/tmp/iss_status.json"
+# /usr/local/bin/iss is a link to the tracker's folder; a plain copy looks in ~/iss_tracker
+TRACKER = os.path.dirname(os.path.realpath(__file__))
+if not os.path.exists(os.path.join(TRACKER, "iss_tracker.py")):
+    TRACKER = os.path.join(pwd.getpwuid(1000).pw_dir, "iss_tracker")
+try:
+    with open(os.path.join(TRACKER, "config.json")) as f:
+        CFG = json.load(f)
+except Exception:
+    CFG = {}
+STATUS = CFG.get("status_file", "/tmp/iss_status.json")
+PASSES = os.path.join(TRACKER, CFG.get("passes_dir", "passes"))    # an absolute passes_dir stays as it is
 G, Y, R, B, X = "\033[32m", "\033[33m", "\033[31m", "\033[1m", "\033[0m"
 
 
@@ -34,7 +42,7 @@ def mins(s):
 
 
 def pass_dirs():
-    return sorted(d for d in glob.glob(os.path.join(TRACKER, "passes", "ISS_*")) if os.path.isdir(d))
+    return sorted(d for d in glob.glob(os.path.join(PASSES, "ISS_*")) if os.path.isdir(d))
 
 
 def packets(d):

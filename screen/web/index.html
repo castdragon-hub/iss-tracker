@@ -243,9 +243,8 @@ async function loadStatus() {
 async function loadHistory() {
   let h;
   try { h = await (await fetch('history.json', {cache:'no-store'})).json(); } catch (e) { return; }
-  const iss = h.packets.filter(p => p.via_iss === 'yes');
-  $('pktcount').textContent = `${iss.length} total`;
-  $('packets').innerHTML = iss.length ? iss.slice(0, 25).map(p => {
+  $('pktcount').textContent = `${h.packet_count} total`;
+  $('packets').innerHTML = h.packets.length ? h.packets.map(p => {
     const d = new Date(p.utc_time);
     const to = (p.payload || '').match(/^:([^:]+?)\s*:/);
     const msg = (p.payload || '').replace(/^:[^:]+:/, '').replace(/<0x0a>|<0x0d>/g, '').trim();
@@ -254,8 +253,8 @@ async function loadHistory() {
       <div class="msg">${esc(msg)}</div>
       <div class="meta">${esc(p.frequency_mhz)} MHz · el ${esc(p.iss_elevation_deg)}° az ${esc(p.iss_azimuth_deg)}° · ${esc(p.iss_distance_km)} km</div></div>`;
   }).join('') : '<span class="muted">None yet — keep listening.</span>';
-  $('passcount').textContent = `${h.passes.length} recorded`;
-  $('passes').innerHTML = h.passes.slice(0, 12).map(p => {
+  $('passcount').textContent = `${h.pass_count} recorded`;
+  $('passes').innerHTML = h.passes.map(p => {
     const d = new Date(p.start);
     return `<div class="pass"><span>${fmtDay(d)} ${fmtTime(d)}</span><span>${(p.max_el ?? 0).toFixed(0)}°</span>
       <span class="${p.via_iss ? 'y' : 'muted'}">${p.via_iss ? p.via_iss + ' pkt' : '—'}</span></div>`;

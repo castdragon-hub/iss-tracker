@@ -49,12 +49,13 @@ The two methods below do the same by hand.
 git clone https://github.com/castdragon-hub/iss-tracker.git ~/iss_tracker
 cd ~/iss_tracker
 cp config.example.json config.json
+chmod 600 config.json
 nano config.json                     # set latitude, longitude, elevation_m (and operator, optional)
 
 sudo apt update
 sudo apt install rtl-sdr alsa-utils sox direwolf python3-pip
 pip install skyfield sstv --break-system-packages
-sudo install -m 755 iss /usr/local/bin/iss        # the status command (optional)
+sudo ln -sfn ~/iss_tracker/iss /usr/local/bin/iss  # the status command (optional)
 ```
 
 1. Plug in the RTL-SDR and check that it's found: `rtl_test` (Ctrl+C to stop). If it says the device is busy, run
@@ -128,7 +129,7 @@ passes/ISS_20261208_2241Z_aprs.zip
   summary.json    pass times (UTC), max elevation, your location, packet counts, image names
   packets.csv     decoded packets (aprs mode)
   sstv_image.png  decoded picture (sstv mode)
-  recording_*.wav the raw audio of the pass (APRS: numbered pieces split at each Doppler retune)
+  recording_*.wav the raw audio of the pass in numbered pieces (a new one at each Doppler retune or radio restart)
 ```
 
 `summary.json` and `packets.csv` include your latitude/longitude and the `operator` name from config.json. Keep

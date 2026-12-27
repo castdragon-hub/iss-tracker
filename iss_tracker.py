@@ -98,6 +98,7 @@ def load_config():
         example = os.path.join(HERE, "config.example.json")
         if os.path.exists(example):
             shutil.copy(example, CONFIG_PATH)
+            os.chmod(CONFIG_PATH, 0o600)      # it can hold an API key and an email app password
             sys.exit(f"Created {CONFIG_PATH} from config.example.json. "
                      "Set your latitude and longitude in it, then start again.")
         sys.exit(f"{CONFIG_PATH} not found (copy config.example.json to config.json).")
@@ -158,9 +159,21 @@ def tle_age_hours():
     return (time.time() - os.path.getmtime(TLE_PATH)) / 3600
 
 
+def read_tle():
+    """The saved orbit data as (name, line 1, line 2), or None if it's missing or damaged."""
+    try:
+        with open(TLE_PATH) as f:
+            lines = [l.strip() for l in f.readlines()[:3]]
+    except (OSError, ValueError):
+        return None
+    if len(lines) == 3 and lines[1].startswith("1 ") and lines[2].startswith("2 "):
+        return lines
+    return None
+
+
 def refresh_tle(max_age_hours):
-    """Download fresh orbit data if ours is old. Silently keep the old copy if offline."""
-    age = tle_age_hours()
+    """Download fresh orbit data if ours is old or damaged. Keep the old copy if offline."""
+    age = tle_age_hours() if read_tle() else None
     if age is not None and age < max_age_hours:
         return
     try:
@@ -168,8 +181,11 @@ def refresh_tle(max_age_hours):
             text = r.read().decode().strip()
         lines = [l.strip() for l in text.splitlines() if l.strip()]
         if len(lines) >= 3 and lines[1].startswith("1 ") and lines[2].startswith("2 "):
-            with open(TLE_PATH, "w") as f:
+            with open(TLE_PATH + ".tmp", "w") as f:      # a power cut must not leave half a file
                 f.write("\n".join(lines[:3]) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(TLE_PATH + ".tmp", TLE_PATH)
             log("Orbit data refreshed from CelesTrak.")
         else:
             log("Got unexpected orbit data; keeping the old copy.")
@@ -215,8 +231,7 @@ def lookup_aprs_frequencies():
 
 
 def load_satellite():
-    with open(TLE_PATH) as f:
-        name, l1, l2 = [l.strip() for l in f.readlines()[:3]]
+    name, l1, l2 = read_tle()
     return EarthSatellite(l1, l2, name, ts)
 
 
@@ -270,6 +285,7 @@ def compass(az):
 
 class PassSession:
     """One ISS pass: runs the radio in the chosen mode and collects everything into a folder."""
+    RESTART_S = 5                     # wait between restarts when the radio keeps dropping out
 
     def __init__(self, cfg, sat, here, p, freqs):
         self.cfg = cfg
@@ -290,7 +306,8 @@ class PassSession:
         os.makedirs(self.dir, exist_ok=True)
         self.csv_path = os.path.join(self.dir, "packets.csv")
         self.offset_hz = 0            # Doppler correction currently applied
-        self.segment = 0
+        self.segment = 0              # every (re)start records to a new, numbered file
+        self.started = 0.0
         self.wav = None
 
     # -- radio
@@ -326,26 +343,26 @@ class PassSession:
         r = self.cfg["radio"]
         dev, gain, sq = r["device_index"], r["gain"], r["squelch"]
         tune_hz = int(round(self.freq * 1e6 + self.offset_hz))
+        self.started = time.monotonic()
+        self.segment += 1
+        self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz_{self.segment:02d}.wav")
         if self.is_aprs:
             make_direwolf_conf()
             # UHF has ~3x the Doppler shift (about +/-10 kHz), so listen wider there.
             rate = 48000 if self.freq > 300 else 24000
-            self.segment += 1
-            self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz_{self.segment:02d}.wav")
             cmd = (
                 f"{self.receiver_cmd(dev, tune_hz, rate, gain, 0, 'aprs')} "
                 f"| tee >(sox -q -t raw -r {rate} -e signed -b 16 -c 1 - '{self.wav}') "
                 f"| direwolf -c '{DIREWOLF_CONF}' -r {rate} -t 0 -q hd -"
             )
-            self._open_csv()
+            csv_file = self._open_csv()
             self.proc = subprocess.Popen(["bash", "-c", cmd], start_new_session=True,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          text=True, bufsize=1)
-            self.reader = threading.Thread(target=self._read_packets, daemon=True)
+            self.reader = threading.Thread(target=self._read_packets,
+                                           args=(self.proc.stdout, csv_file), daemon=True)
             self.reader.start()
         else:
-            if not self.wav:   # SSTV/voice: one continuous recording, no retuning
-                self.wav = os.path.join(self.dir, f"recording_{self.freq:.3f}MHz.wav")
             play = "| aplay -q -r 48000 -f S16_LE -t raw -c 1" if r.get("play_audio", True) else "> /dev/null"
             squelch = sq if self.mode == "voice" else 0
             rate = r["sample_rate"]
@@ -364,6 +381,14 @@ class PassSession:
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
+
+    def restart_if_dead(self):
+        """Start the receiver again if it dropped out, e.g. the dongle was unplugged."""
+        if self.alive() or time.monotonic() - self.started < self.RESTART_S:
+            return
+        log("Radio stopped unexpectedly; restarting")
+        self.stop()
+        self.start()
 
     def stop(self):
         if not self.proc:
@@ -385,17 +410,23 @@ class PassSession:
 
     def _open_csv(self):
         new = not os.path.exists(self.csv_path)
-        self.csv_file = open(self.csv_path, "a", newline="")
-        self.csv = csv.writer(self.csv_file)
+        f = open(self.csv_path, "a", newline="")
         if new:
-            self.csv.writerow([
+            csv.writer(f).writerow([
                 "utc_time", "frequency_mhz", "from_call", "path", "via_iss",
                 "iss_elevation_deg", "iss_azimuth_deg", "iss_distance_km", "doppler_correction_hz",
                 "receiver_lat", "receiver_lon", "payload",
             ])
+        return f
 
-    def _read_packets(self):
-        for line in self.proc.stdout:
+    def _read_packets(self, stdout, csv_file):
+        """Reader thread, one per receiver start. It owns csv_file and closes it at the end."""
+        with csv_file:
+            self._log_packets(stdout, csv_file)
+
+    def _log_packets(self, stdout, csv_file):
+        writer = csv.writer(csv_file)
+        for line in stdout:
             m = PACKET_RE.match(line.strip())
             if not m:
                 continue
@@ -406,37 +437,48 @@ class PassSession:
                 self.packets += 1
                 if via_iss:
                     self.iss_packets += 1
-                self.csv.writerow([
+                writer.writerow([
                     utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), self.freq, src, path,
                     "yes" if via_iss else "no", el, az, km, round(self.offset_hz),
                     self.cfg["latitude"], self.cfg["longitude"], payload,
                 ])
-                self.csv_file.flush()
+                csv_file.flush()
             log(f"{'ISS ' if via_iss else ''}packet: {src}>{path}")
-        if hasattr(self, "csv_file"):
-            self.csv_file.close()
 
     # -- after the pass
 
+    def recordings(self):
+        return sorted(glob.glob(os.path.join(self.dir, "recording_*.wav")))
+
     def decode_sstv(self):
-        """Turn the recording into pictures. Needs the 'sstv' Python package."""
-        if not os.path.exists(self.wav) or os.path.getsize(self.wav) < 100_000:
+        """Turn the recordings into pictures. Needs the 'sstv' Python package."""
+        wavs = [w for w in self.recordings() if os.path.getsize(w) >= 100_000]
+        if not wavs:
             return []
         exe = shutil.which("sstv")
         if not exe:
             log("SSTV decoder not installed (pip install sstv); keeping the recording only.")
             return []
-        out = os.path.join(self.dir, "sstv_image.png")
         log("Decoding SSTV picture...")
-        try:
-            subprocess.run([exe, "-d", self.wav, "-o", out], timeout=900, check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            log("SSTV decode took too long; skipped.")
+        deadline = time.monotonic() + 900
+        for i, wav in enumerate(wavs, 1):          # more than one only if the radio dropped out
+            out = os.path.join(self.dir, "sstv_image.png" if i == 1 else f"sstv_image_{i:02d}.png")
+            try:
+                subprocess.run([exe, "-d", wav, "-o", out], check=False,
+                               timeout=max(1, deadline - time.monotonic()),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                log("SSTV decode took too long; skipped.")
+                break
         return [os.path.basename(f) for f in glob.glob(os.path.join(self.dir, "*.png"))]
 
     def finish(self):
         images = self.decode_sstv() if self.mode == "sstv" else []
+        if self.is_aprs and self.packets == 0:
+            log("No packets heard this pass.")
+        if not self.cfg.get("keep_recordings", True) and (self.packets or images):
+            for f in self.recordings():
+                os.remove(f)
         p = self.p
         summary = {
             "object": "ISS (ZARYA), NORAD 25544",
@@ -455,20 +497,11 @@ class PassSession:
             "packets_decoded": self.packets,
             "packets_via_iss": self.iss_packets,
             "sstv_images": images,
-            "recordings": sorted(os.path.basename(f) for f in glob.glob(os.path.join(self.dir, "recording_*.wav"))),
+            "recordings": [os.path.basename(f) for f in self.recordings()],
             "orbit_data_age_days": round((tle_age_hours() or 0) / 24, 1),
         }
         with open(os.path.join(self.dir, "summary.json"), "w") as f:
             json.dump(summary, f, indent=2)
-        # Drop an empty APRS log so the bundle isn't confusing.
-        if self.is_aprs and self.packets == 0:
-            log("No packets heard this pass.")
-        if not self.cfg.get("keep_recordings", True) and (self.is_aprs or images):
-            for f in glob.glob(os.path.join(self.dir, "recording_*.wav")):
-                os.remove(f)
-            summary["recordings"] = []
-            with open(os.path.join(self.dir, "summary.json"), "w") as f:
-                json.dump(summary, f, indent=2)
         bundle = shutil.make_archive(self.dir, "zip", self.dir)
         log(f"Pass saved: {bundle}  ({self.iss_packets} ISS packets, {len(images)} images)")
         return summary
@@ -937,6 +970,7 @@ class PassEmailer:
     Emails a report after every ISS pass: the packets heard (in the message and as CSV),
     the pass summary, and any SSTV pictures. Passes are queued in email_outbox.json and
     sent whenever the Pi is online, so passes heard in the car arrive once it's back on Wi-Fi.
+    Sending runs in its own thread, so a slow connection never delays the next pass.
     """
 
     OUTBOX = os.path.join(HERE, "email_outbox.json")
@@ -955,6 +989,8 @@ class PassEmailer:
         self.retry_s = 120
         self.last_try = 0
         self.last_result = ""
+        self.lock = threading.Lock()       # guards outbox and its file
+        self.thread = None
         try:
             with open(self.OUTBOX) as f:
                 self.outbox = json.load(f)
@@ -974,24 +1010,36 @@ class PassEmailer:
             return
         if self.only_heard and not summary.get("packets_decoded") and not summary.get("sstv_images"):
             return
-        if pass_dir not in self.outbox:
-            self.outbox.append(pass_dir)
-            self._save()
+        with self.lock:
+            if pass_dir not in self.outbox:
+                self.outbox.append(pass_dir)
+                self._save()
         self.last_try = 0               # try right away
 
+    def done(self, pass_dir):
+        """Take a pass off the queue."""
+        with self.lock:
+            if pass_dir in self.outbox:
+                self.outbox.remove(pass_dir)
+                self._save()
+
     def tick(self):
+        """Call from the main loop: starts sending the oldest queued report when one is due."""
+        if self.thread and self.thread.is_alive():
+            return
         if not (self.enabled and self.outbox) or time.time() - self.last_try < self.retry_s:
             return
         self.last_try = time.time()
-        pass_dir = self.outbox[0]
-        if not os.path.isdir(pass_dir):
-            self.outbox.pop(0)
-            self._save()
-            return
+        self.thread = threading.Thread(target=self._send_queued, args=(self.outbox[0],), daemon=True)
+        self.thread.start()
+
+    def _send_queued(self, pass_dir):
         try:
+            if not os.path.isdir(pass_dir):
+                self.done(pass_dir)
+                return
             self.send(pass_dir)
-            self.outbox.pop(0)
-            self._save()
+            self.done(pass_dir)
             self.last_result = f"sent {os.path.basename(pass_dir)} ({datetime.now():%a %b %d %I:%M %p})"
             log(f"Emailed pass report: {os.path.basename(pass_dir)}")
         except Exception as ex:          # offline (car) or a bad password: keep it and retry
@@ -1138,18 +1186,19 @@ def main():
     while True:
         now = utcnow()
 
-        # Re-check orbit data hourly (never mid-pass).
-        if state != "tracking" and (sat is None or time.time() - last_refresh_check > 3600):
+        # Re-check orbit data hourly (only when idle: the downloads could delay a pass).
+        if state == "idle" and (sat is None or time.time() - last_refresh_check > 3600):
             refresh_tle(cfg["tle_max_age_hours"])
             last_refresh_check = time.time()
             if sstv_watch.check():
                 beep(2)
-            if not os.path.exists(TLE_PATH):
+            if not read_tle():
                 time.sleep(60)
                 continue
             sat = load_satellite()
             p = None
-        if p is None or (state == "idle" and now > p["set"]):
+        if p is None or (state != "tracking" and now > p["set"]):
+            state = "idle"            # also when an alerted pass was missed, e.g. the clock jumped
             p = next_pass(sat, here, cfg["min_elevation_deg"])
             if p:
                 log(f"Next pass {p['rise'].astimezone():%a %H:%M}, max {p['max_el']}°, "
@@ -1222,9 +1271,8 @@ def main():
                 elif doppler_on and session.is_aprs and abs(
                         doppler_offset_hz(sat, here, session.freq) - session.offset_hz) >= doppler_step:
                     session.retune(doppler_offset_hz(sat, here, session.freq))
-                elif not session.alive():
-                    log("Radio stopped unexpectedly; restarting")
-                    session.start()
+                else:
+                    session.restart_if_dead()
 
         if state != "tracking":
             aircraft.poll()
@@ -1274,9 +1322,7 @@ def email_passes(send_all):
                      "(it must be an app password, not your normal password).")
         except Exception as ex:
             sys.exit(f"Couldn't send {os.path.basename(d)}: {ex}")
-        if d in em.outbox:
-            em.outbox.remove(d)
-            em._save()
+        em.done(d)
 
 
 if __name__ == "__main__":

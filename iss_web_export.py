@@ -7,6 +7,7 @@ import csv, glob, json, os, shutil, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = "/var/www/html/iss"
 WATERFALL = "/dev/shm/iss_waterfall.json"   # written by waterfall_tap.py during a pass
+MAX_PASSES, MAX_PACKETS = 12, 25            # how many the page lists
 
 
 def write(name, data):
@@ -16,12 +17,12 @@ def write(name, data):
     os.replace(tmp, os.path.join(OUT, name))
 
 
-def status_file():
+def load_config():
     try:
         with open(os.path.join(HERE, "config.json")) as f:
-            return json.load(f).get("status_file", "/tmp/iss_status.json")
+            return json.load(f)
     except Exception:
-        return "/tmp/iss_status.json"
+        return {}
 
 
 def export_status(path):
@@ -36,13 +37,25 @@ def export_status(path):
     write("status.json", s)
 
 
-def export_history():
-    passes, packets = [], []
-    for d in sorted(glob.glob(os.path.join(HERE, "passes", "ISS_*")), reverse=True):
-        if not os.path.isdir(d):
-            continue
+def summaries(passes_dir):
+    """[(summary.json path, time written)] of every finished pass, newest pass first."""
+    found = []
+    # join keeps an absolute passes_dir as it is
+    for path in glob.glob(os.path.join(HERE, passes_dir, "ISS_*", "summary.json")):
         try:
-            with open(os.path.join(d, "summary.json")) as f:
+            found.append((path, os.stat(path).st_mtime_ns))
+        except OSError:
+            pass
+    return sorted(found, reverse=True)
+
+
+def export_history(found):
+    """The page shows the latest passes and ISS packets plus the totals, so send only those."""
+    passes, packets = [], []
+    for path, _ in found:
+        d = os.path.dirname(path)
+        try:
+            with open(path) as f:
                 sm = json.load(f)
         except Exception:
             continue
@@ -56,14 +69,18 @@ def export_history():
         try:
             with open(os.path.join(d, "packets.csv"), newline="") as f:
                 for r in csv.DictReader(f):
-                    packets.append({k: r.get(k) for k in (
-                        "utc_time", "frequency_mhz", "from_call", "path", "via_iss",
-                        "iss_elevation_deg", "iss_azimuth_deg", "iss_distance_km",
-                        "doppler_correction_hz", "payload")})
+                    if r.get("via_iss") == "yes":
+                        packets.append({k: r.get(k) for k in (
+                            "utc_time", "frequency_mhz", "from_call", "iss_elevation_deg",
+                            "iss_azimuth_deg", "iss_distance_km", "payload")})
         except Exception:
             pass
     packets.sort(key=lambda p: p.get("utc_time") or "", reverse=True)
-    write("history.json", {"passes": passes, "packets": packets})
+    write("history.json", {"passes": passes[:MAX_PASSES], "pass_count": len(passes),
+                           "packets": packets[:MAX_PACKETS], "packet_count": len(packets)})
+
+
+def export_tle():
     try:
         shutil.copyfile(os.path.join(HERE, "iss.tle"), os.path.join(OUT, "tle.txt"))
     except Exception:
@@ -75,12 +92,17 @@ def main():
     link = os.path.join(OUT, "waterfall.json")
     if not os.path.islink(link):
         os.symlink(WATERFALL, link)
-    last_hist = 0
+    last_check, exported = 0, None
     while True:
-        export_status(status_file())
-        if time.time() - last_hist > 60:
-            export_history()
-            last_hist = time.time()
+        cfg = load_config()
+        export_status(cfg.get("status_file", "/tmp/iss_status.json"))
+        if time.time() - last_check > 60:
+            last_check = time.time()
+            export_tle()
+            found = summaries(cfg.get("passes_dir", "passes"))
+            if found != exported:              # only re-read the passes when one was added
+                export_history(found)
+                exported = found
         time.sleep(3)
 
 

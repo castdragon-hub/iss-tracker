@@ -77,7 +77,8 @@ next boot it installs everything, including Wi-Fi, SSH, packages, the ADS-B rece
 1. Put the card in your computer. Copy this repository into the boot partition as a folder named `iss_tracker`
    (so `bootfs/iss_tracker/iss_tracker.py` exists).
 2. In that folder:
-   - `config.json`: copy `config.example.json` and set your latitude and longitude.
+   - `config.json`: copy `config.example.json` and set your latitude and longitude. The installer moves it to
+     the Pi's home folder and deletes it from the card, because it can hold passwords.
    - `wifi.txt` (optional): copy `sd-install/wifi.txt.example` and fill it in. The SSID is case-sensitive. The file
      is deleted from the card once it's been applied.
    - `authorized_keys` (optional): your SSH public key(s), one per line, for password-less login.

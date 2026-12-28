@@ -12,7 +12,7 @@
 # Expected layout on the boot partition:
 #   /boot/firmware/iss_tracker/            <- this repository
 #   /boot/firmware/iss_tracker/sd-install/setup.sh
-#   /boot/firmware/iss_tracker/config.json      (optional, your settings)
+#   /boot/firmware/iss_tracker/config.json      (optional, your settings; deleted once copied)
 #   /boot/firmware/iss_tracker/wifi.txt         (optional, see wifi.txt.example)
 #   /boot/firmware/iss_tracker/authorized_keys  (optional, SSH public key(s))
 # Can also be run by hand on a booted Pi:  sudo bash /boot/firmware/iss_tracker/sd-install/setup.sh
@@ -56,6 +56,16 @@ fi
 chmod 755 "$DEST/iss_tracker.py" "$DEST/iss"
 chmod 600 "$DEST/config.json"   # it can hold an API key and an email app password
 chown -R "$U:$U" "$DEST"
+# Anyone can read the card's boot partition, so don't leave a second copy of the settings there.
+if [ -f "$SRC/config.json" ]; then
+  if cmp -s "$SRC/config.json" "$DEST/config.json"; then
+    sync   # the copy must be safely saved before the original goes
+    shred -u "$SRC/config.json" 2>/dev/null || rm -f "$SRC/config.json"
+    echo "config.json removed from the card (now in $DEST)"
+  else
+    echo "WARNING: config.json on the card differs from $DEST/config.json, which was kept. Delete the card's copy if it holds a password."
+  fi
+fi
 ln -sfn "$DEST/iss" /usr/local/bin/iss
 
 # --- SSH: enable the server; install keys if provided ---

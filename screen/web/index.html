@@ -87,6 +87,11 @@
       </div>
     </div>
 
+    <div class="card" id="sigCard" style="display:none">
+      <div class="h"><span>Signals heard</span><span id="sigcount"></span></div>
+      <div id="signals" class="muted"></div>
+    </div>
+
     <div class="card">
       <div class="h"><span>Packets heard via ISS</span><span id="pktcount"></span></div>
       <div id="packets" class="muted">Loading…</div>
@@ -123,8 +128,8 @@ let homeMarker = null, follow = true;
 map.on('dragstart', () => follow = false);
 map.on('dblclick', () => follow = true);
 
-const fmtTime = d => d.toLocaleTimeString([], { hour:'numeric', minute:'2-digit' });
-const fmtDay  = d => d.toLocaleDateString([], { weekday:'short', month:'short', day:'numeric' });
+const fmtTime = d => d.toLocaleTimeString('en-US', { timeZone:'America/New_York', hour12:true, hour:'numeric', minute:'2-digit' });
+const fmtDay  = d => d.toLocaleDateString('en-US', { timeZone:'America/New_York', weekday:'short', month:'short', day:'numeric' });
 const pad = n => String(n).padStart(2,'0');
 function fmtDur(s) {
   s = Math.max(0, Math.round(s));
@@ -171,7 +176,7 @@ function drawTrack() {
 
 function tick() {
   const now = new Date();
-  $('clock').textContent = now.toLocaleTimeString([], { hour:'numeric', minute:'2-digit', second:'2-digit' });
+  $('clock').textContent = now.toLocaleTimeString('en-US', { timeZone:'America/New_York', hour12:true, hour:'numeric', minute:'2-digit', second:'2-digit' });
   if (satrec) {
     const p = subpoint(now);
     if (p) {
@@ -220,7 +225,9 @@ async function loadStatus() {
   if (s.next_rise) { const r = new Date(s.next_rise); $('rise').textContent = `${fmtDay(r)} ${fmtTime(r)}`; }
   $('maxel').textContent = s.max_elevation_deg != null ? s.max_elevation_deg.toFixed(1) + '°' : '—';
   const fq = s.planned_frequencies_mhz || [s.frequency_mhz];
-  $('freq').textContent = s.state === 'tracking' ? `${s.frequency_mhz} MHz` : fq.map(f => f + ' MHz').join(' → ');
+  $('freq').textContent = s.state === 'tracking' ? `${(s.listening_mhz || [s.frequency_mhz]).join(' · ')} MHz`
+    : s.mode === 'all' ? `all ${fq.length} ISS channels` : fq.map(f => f + ' MHz').join(' → ');
+  if (s.mode === 'all') $('sigCard').style.display = '';
   const rcv = s.last_pass && s.last_pass.receiver;
   if (rcv && !home) {
     home = rcv;
@@ -243,13 +250,18 @@ async function loadStatus() {
 async function loadHistory() {
   let h;
   try { h = await (await fetch('history.json', {cache:'no-store'})).json(); } catch (e) { return; }
+  $('sigcount').textContent = `${h.signal_count || 0} total`;
+  $('signals').innerHTML = (h.signals || []).map(x => {
+    const d = new Date(x.time);
+    return `<div class="pass"><span>${fmtDay(d)} ${fmtTime(d)}</span><span>${esc(x.mhz)} MHz · ${esc(x.seconds)} s${x.origin === 'iss' ? ' · ISS' : ' · unsure'}</span></div>`;
+  }).join('') || 'None yet — keep listening.';
   $('pktcount').textContent = `${h.packet_count} total`;
   $('packets').innerHTML = h.packets.length ? h.packets.map(p => {
     const d = new Date(p.utc_time);
     const to = (p.payload || '').match(/^:([^:]+?)\s*:/);
     const msg = (p.payload || '').replace(/^:[^:]+:/, '').replace(/<0x0a>|<0x0d>/g, '').trim();
     return `<div class="pkt"><div><span class="call">${esc(p.from_call)}</span>${to ? ' → ' + esc(to[1]) : ''}
-      <span class="meta" style="float:right">${fmtDay(d)} ${d.toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'})}</span></div>
+      <span class="meta" style="float:right">${fmtDay(d)} ${d.toLocaleTimeString('en-US', { timeZone:'America/New_York', hour12:true,hour:'numeric',minute:'2-digit',second:'2-digit'})}</span></div>
       <div class="msg">${esc(msg)}</div>
       <div class="meta">${esc(p.frequency_mhz)} MHz · el ${esc(p.iss_elevation_deg)}° az ${esc(p.iss_azimuth_deg)}° · ${esc(p.iss_distance_km)} km</div></div>`;
   }).join('') : '<span class="muted">None yet — keep listening.</span>';

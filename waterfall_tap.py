@@ -42,7 +42,15 @@ class Waterfall:
     def row(self, x):
         x = x[:len(x) // BINS * BINS].reshape(-1, BINS) * self.win
         power = (np.abs(np.fft.fft(x, axis=1)) ** 2).mean(axis=0)
-        db = 10 * np.log10(np.fft.fftshift(power) + 1e-3)
+        self.add_row(np.fft.fftshift(power))
+
+    def add_power(self, power):
+        """A finished row of BINS powers, lowest frequency first (used by iss_monitor.py)."""
+        self.add_row(power)
+        self.write()
+
+    def add_row(self, power):
+        db = 10 * np.log10(power + 1e-3)
         # 30th percentile = noise, even when a strong signal fills half the width
         level = float(np.percentile(db, 30))
         self.floor = level if self.floor is None else 0.95 * self.floor + 0.05 * level

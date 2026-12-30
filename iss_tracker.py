@@ -57,12 +57,17 @@ TLE_PATH = os.path.join(HERE, "iss.tle")
 BEEP_PATH = os.path.join(HERE, "beep.wav")
 DIREWOLF_CONF = os.path.join(HERE, "direwolf-sdr.conf")
 WATERFALL_TAP = os.path.join(HERE, "waterfall_tap.py")
+MONITOR = os.path.join(HERE, "iss_monitor.py")
+MONITOR_SETTINGS = "/tmp/iss_monitor.json"
+MONITOR_DIREWOLF = "/tmp/iss_monitor_direwolf.conf"
 ISS_NORAD_ID = 25544
 TLE_URL = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={ISS_NORAD_ID}&FORMAT=tle"
 
 # Each mode lists the frequencies it uses. aprs_both listens to the first for the first half
 # of the pass and the second for the rest (one RTL-SDR can only sit on one of them at a time).
 MODE_FREQS = {
+    # every ISS channel this kind of dongle can hear, several at once (see iss_monitor.py)
+    "all": [437.800, 437.825, 437.550, 145.800, 145.825, 143.625],
     "aprs_uhf": [437.825],            # ISS APRS while the VHF radio is out of service
     "aprs_vhf": [145.825],            # ISS APRS normal frequency
     "aprs_both": [437.825, 145.825],
@@ -76,6 +81,13 @@ APRS_FREQ_CACHE = os.path.join(HERE, "aprs_freqs.json")
 APRS_FALLBACK = [437.825, 145.825]
 SATNOGS_URL = (f"https://db.satnogs.org/api/transmitters/"
                f"?satellite__norad_cat_id={ISS_NORAD_ID}&format=json")
+
+# Run as a separate process: python -c SSTV_CODE recording.wav output-name
+SSTV_CODE = """
+import sys, sstv
+for i, image in enumerate(sstv.decode_from_wav(sys.argv[1]), 1):
+    image.save(f"{sys.argv[2]}_{i}.png")
+"""
 
 # Direwolf prints received packets like:  [0.4] W1ABC-7>APRS,RS0ISS*,WIDE2-1:=3555.34N/08000.32W...
 PACKET_RE = re.compile(r"^\[[^\]]*\]\s+([A-Z0-9-]+)>([^:]+):(.*)$")
@@ -139,7 +151,9 @@ def make_direwolf_conf():
             f.write("ADEVICE null null\nCHANNEL 0\nMODEM 1200\n")
 
 
-def beep(times=3):
+def beep(cfg, times=3):
+    if not cfg.get("beeps", True):
+        return
     for _ in range(times):
         subprocess.run(["aplay", "-q", BEEP_PATH], check=False)
         time.sleep(0.3)
@@ -266,9 +280,9 @@ def look_angles(sat, here):
     return round(alt.degrees, 1), round(az.degrees, 1), round(dist.km)
 
 
-def doppler_offset_hz(sat, here, freq_mhz):
-    """How far the ISS signal is shifted right now (Hz). Positive = arrives higher."""
-    now = ts.now()
+def doppler_offset_hz(sat, here, freq_mhz, when=None):
+    """How far the ISS signal is shifted (Hz), now or at `when`. Positive = arrives higher."""
+    now = ts.now() if when is None else when
     later = ts.tt_jd(now.tt + 1 / 86400)          # one second later
     d1 = (sat - here).at(now).distance().km
     d2 = (sat - here).at(later).distance().km
@@ -296,6 +310,9 @@ class PassSession:
         self.freqs = freqs
         self.freq = self.freqs[0]
         self.is_aprs = self.mode.startswith("aprs")
+        self.is_all = self.mode == "all"
+        self.listening = [self.freq]  # tuned right now; mode "all" hears several at once
+        self.signals = []             # mode "all": every transmission that has ended
         self.proc = None
         self.reader = None
         self.packets = 0
@@ -339,7 +356,57 @@ class PassSession:
         self.offset_hz = offset_hz
         self.start()
 
+    def start_monitor(self):
+        """Mode "all": iss_monitor.py runs the radio and reports what it hears."""
+        r = self.cfg["radio"]
+        with open(MONITOR_DIREWOLF, "w") as f:       # two run at once, so no network ports
+            f.write("ADEVICE null null\nCHANNEL 0\nMODEM 1200\nAGWPORT 0\nKISSPORT 0\n")
+        # Doppler for the whole pass, worked out here so the monitor needs no orbit code
+        start = utcnow() - timedelta(seconds=10)
+        seconds = int((self.p["set"] - start).total_seconds()) + 60
+        doppler = []
+        for i in range(0, max(seconds, 10), 2):
+            when = start + timedelta(seconds=i)
+            doppler.append([when.timestamp(),
+                            doppler_offset_hz(self.sat, self.here, 1e-6, ts.from_datetime(when))])
+        with open(MONITOR_SETTINGS, "w") as f:
+            json.dump({"device": r["device_index"], "gain": r["gain"], "outdir": self.dir,
+                       "direwolf_conf": MONITOR_DIREWOLF, "waterfall": self.cfg.get("waterfall", True),
+                       "doppler": doppler}, f)
+        self.started = time.monotonic()
+        csv_file = self._open_csv()
+        self.proc = subprocess.Popen([sys.executable, MONITOR, MONITOR_SETTINGS], start_new_session=True,
+                                     stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.reader = threading.Thread(target=self._read_monitor,
+                                       args=(self.proc.stdout, csv_file), daemon=True)
+        self.reader.start()
+        log(f"Listening to all ISS channels: {', '.join(f'{f:.3f}' for f in self.freqs)} MHz")
+
+    def _read_monitor(self, stdout, csv_file):
+        with csv_file:
+            writer = csv.writer(csv_file)
+            for line in stdout:
+                try:
+                    e = json.loads(line)
+                    if e["event"] == "tuned":
+                        self.freq, self.listening = e["mhz"][0], e["mhz"]
+                    elif e["event"] == "packet":
+                        self._log_packet(writer, csv_file, e["line"], e["mhz"],
+                                         doppler_offset_hz(self.sat, self.here, e["mhz"]))
+                    elif e["event"] == "signal":
+                        log(f"Signal on {e['mhz']:.3f} MHz")
+                    elif e["event"] == "signal_end":
+                        del e["event"]
+                        e["time"] = datetime.fromtimestamp(e["time"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        self.signals.append(e)
+                        log(f"Signal on {e['mhz']:.3f} MHz ended: {e['seconds']} s, "
+                            f"{e['peak_db']} dB over the noise, from: {e['origin']}")
+                except (ValueError, KeyError) as ex:
+                    log(f"Monitor said something odd ({ex}): {line.strip()[:120]}")
+
     def start(self):
+        if self.is_all:
+            return self.start_monitor()
         r = self.cfg["radio"]
         dev, gain, sq = r["device_index"], r["gain"], r["squelch"]
         tune_hz = int(round(self.freq * 1e6 + self.offset_hz))
@@ -427,23 +494,26 @@ class PassSession:
     def _log_packets(self, stdout, csv_file):
         writer = csv.writer(csv_file)
         for line in stdout:
-            m = PACKET_RE.match(line.strip())
-            if not m:
-                continue
-            src, path, payload = m.groups()
-            via_iss = any(c in path.upper() for c in ISS_CALLS) or src.upper().startswith(ISS_CALLS)
-            el, az, km = look_angles(self.sat, self.here)
-            with self.lock:
-                self.packets += 1
-                if via_iss:
-                    self.iss_packets += 1
-                writer.writerow([
-                    utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), self.freq, src, path,
-                    "yes" if via_iss else "no", el, az, km, round(self.offset_hz),
-                    self.cfg["latitude"], self.cfg["longitude"], payload,
-                ])
-                csv_file.flush()
-            log(f"{'ISS ' if via_iss else ''}packet: {src}>{path}")
+            self._log_packet(writer, csv_file, line, self.freq, self.offset_hz)
+
+    def _log_packet(self, writer, csv_file, line, freq, offset_hz):
+        m = PACKET_RE.match(line.strip())
+        if not m:
+            return
+        src, path, payload = m.groups()
+        via_iss = any(c in path.upper() for c in ISS_CALLS) or src.upper().startswith(ISS_CALLS)
+        el, az, km = look_angles(self.sat, self.here)
+        with self.lock:
+            self.packets += 1
+            if via_iss:
+                self.iss_packets += 1
+            writer.writerow([
+                utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), freq, src, path,
+                "yes" if via_iss else "no", el, az, km, round(offset_hz),
+                self.cfg["latitude"], self.cfg["longitude"], payload,
+            ])
+            csv_file.flush()
+        log(f"{'ISS ' if via_iss else ''}packet: {src}>{path}")
 
     # -- after the pass
 
@@ -453,28 +523,27 @@ class PassSession:
     def decode_sstv(self):
         """Turn the recordings into pictures. Needs the 'sstv' Python package."""
         wavs = [w for w in self.recordings() if os.path.getsize(w) >= 100_000]
+        if self.is_all:                    # a picture takes 36 s or more, on any but the packet channels
+            wavs = [w for w in wavs if ".825MHz" not in w and os.path.getsize(w) >= 30 * 48_000]
         if not wavs:
             return []
-        exe = shutil.which("sstv")
-        if not exe:
-            log("SSTV decoder not installed (pip install sstv); keeping the recording only.")
-            return []
-        log("Decoding SSTV picture...")
+        log("Looking for SSTV pictures...")
         deadline = time.monotonic() + 900
-        for i, wav in enumerate(wavs, 1):          # more than one only if the radio dropped out
-            out = os.path.join(self.dir, "sstv_image.png" if i == 1 else f"sstv_image_{i:02d}.png")
-            try:
-                subprocess.run([exe, "-d", wav, "-o", out], check=False,
-                               timeout=max(1, deadline - time.monotonic()),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for wav in wavs:
+            out = os.path.join(self.dir, "sstv_" + os.path.basename(wav)[len("recording_"):-len(".wav")])
+            try:                           # its own process, so a slow or crashing decode can't stop the tracker
+                r = subprocess.run([sys.executable, "-c", SSTV_CODE, wav, out], capture_output=True, text=True,
+                                   timeout=max(1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 log("SSTV decode took too long; skipped.")
                 break
-        return [os.path.basename(f) for f in glob.glob(os.path.join(self.dir, "*.png"))]
+            if r.returncode:
+                log(f"SSTV decode failed: {(r.stderr.strip().splitlines() or ['?'])[-1][:150]}")
+        return sorted(os.path.basename(f) for f in glob.glob(os.path.join(self.dir, "sstv_*.png")))
 
     def finish(self):
-        images = self.decode_sstv() if self.mode == "sstv" else []
-        if self.is_aprs and self.packets == 0:
+        images = self.decode_sstv() if self.mode == "sstv" or self.is_all else []
+        if (self.is_aprs or self.is_all) and self.packets == 0:
             log("No packets heard this pass.")
         if not self.cfg.get("keep_recordings", True) and (self.packets or images):
             for f in self.recordings():
@@ -497,6 +566,7 @@ class PassSession:
             "packets_decoded": self.packets,
             "packets_via_iss": self.iss_packets,
             "sstv_images": images,
+            "signals": self.signals,
             "recordings": [os.path.basename(f) for f in self.recordings()],
             "orbit_data_age_days": round((tle_age_hours() or 0) / 24, 1),
         }
@@ -1008,7 +1078,8 @@ class PassEmailer:
     def queue(self, pass_dir, summary):
         if not self.enabled:
             return
-        if self.only_heard and not summary.get("packets_decoded") and not summary.get("sstv_images"):
+        if self.only_heard and not (summary.get("packets_decoded") or summary.get("sstv_images")
+                                    or any(x["origin"] != "local" for x in summary.get("signals", []))):
             return
         with self.lock:
             if pass_dir not in self.outbox:
@@ -1067,13 +1138,16 @@ class PassEmailer:
 
         via = sum(1 for r in rows if r.get("via_iss") == "yes")
         images = s.get("sstv_images", [])
+        signals = [x for x in s.get("signals", []) if x.get("origin") != "local"]
         start = local(s.get("pass_start_utc"))
         if images:
             headline = f"{len(images)} SSTV picture(s)"
         elif rows:
             headline = f"{len(rows)} packet(s), {via} via ISS"
+        elif signals:
+            headline = f"{len(signals)} signal(s), no packets"
         else:
-            headline = "no packets"
+            headline = "nothing heard" if s.get("mode") == "all" else "no packets"
         msg = EmailMessage()
         short = start[:-6] + start[-3:] if start != "?" else ""      # drop the seconds
         msg["Subject"] = f"ISS pass {short}: {headline}"
@@ -1095,6 +1169,13 @@ class PassEmailer:
             f"Orbit data age: {s.get('orbit_data_age_days', '?')} days",
             "",
         ]
+        if s.get("signals"):
+            who = {"iss": "moves like the ISS", "local": "on the ground, not the ISS"}
+            lines.append("Signals heard:")
+            for x in s["signals"]:
+                lines.append(f"  {local(x.get('time'))}  {x.get('mhz')} MHz  {x.get('seconds')} s  "
+                             f"{x.get('peak_db')} dB  {who.get(x.get('origin'), 'source unclear')}  {x.get('file')}")
+            lines.append("")
         if rows:
             lines.append("Packets heard:")
             for r in rows:
@@ -1103,7 +1184,7 @@ class PassEmailer:
                     f"{'via ISS' if r.get('via_iss') == 'yes' else 'direct '}  "
                     f"el {r.get('iss_elevation_deg')} deg  {r.get('from_call')} > {r.get('path')}")
                 lines.append(f"      {r.get('payload', '').strip()}")
-        else:
+        elif not signals:
             lines.append("Nothing was decoded this pass. Low passes are often quiet, and the ISS")
             lines.append("radio isn't always on or busy.")
         lines += ["", "-- ISS tracker (github.com/castdragon-hub/iss-tracker)"]
@@ -1191,7 +1272,7 @@ def main():
             refresh_tle(cfg["tle_max_age_hours"])
             last_refresh_check = time.time()
             if sstv_watch.check():
-                beep(2)
+                beep(cfg, 2)
             if not read_tle():
                 time.sleep(60)
                 continue
@@ -1236,11 +1317,11 @@ def main():
                 log(f"ISS rises in {int(until_rise // 60)} min — alerting")
                 if auto:
                     mode_freqs = lookup_aprs_frequencies()   # set the right frequency before the pass
-                beep(3)
+                beep(cfg, 3)
 
             if state in ("idle", "alert") and until_rise <= 0 < until_set:
                 state = "tracking"
-                beep(1)
+                beep(cfg, 1)
                 aircraft.pause()
                 run_hook(cfg["hooks"].get("before_pass"), "Freeing RTL-SDR")
                 time.sleep(1)
@@ -1250,6 +1331,8 @@ def main():
                 session.start()
 
             if state == "tracking":
+                status["listening_mhz"] = session.listening
+                status["signals_heard"] = len(session.signals)
                 status["packets_heard"] = session.packets
                 status["iss_packets"] = session.iss_packets
                 if until_set <= 0:
@@ -1264,7 +1347,7 @@ def main():
                     session = None
                     state = "idle"
                     p = None
-                elif (len(session.freqs) > 1 and session.freq == session.freqs[0]
+                elif (session.is_aprs and len(session.freqs) > 1 and session.freq == session.freqs[0]
                       and now >= p["rise"] + (p["set"] - p["rise"]) / 2):
                     log("Halfway through the pass; switching APRS frequency")
                     session.switch_to_next_frequency()

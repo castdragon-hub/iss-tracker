@@ -113,15 +113,30 @@ Packets only come in while the ISS is overhead, usually a few passes a day of ab
 
 | Mode | Frequency | What you get |
 |---|---|---|
+| `all` | 437.800, 437.825 and 437.550 MHz together, with regular looks at 145.800, 145.825 and 143.625 MHz | Everything the ISS sends that an RTL-SDR can hear: the voice repeater, packets, crew voice and SSTV. Each transmission is saved as its own recording. See [Listening to everything](#listening-to-everything). |
 | `aprs_auto` (default) | Whichever ISS APRS frequency is active | Five minutes before each pass it checks SatNOGS DB (an open database that tracks ARISS transmitter changes) for the active APRS frequency, then tunes to it. Offline, it uses the last answer it got, or both frequencies split across the pass if it has never checked. |
 | `aprs_both` | 437.825 MHz for the first half of the pass, then 145.825 MHz | `packets.csv`, with every decoded APRS packet stamped with the UTC time, frequency, where the ISS was and your location. The `via_iss` column marks packets relayed through the ISS (RS0ISS / ARISS). |
 | `aprs_uhf` | 437.825 MHz | The same, UHF only. ARISS moved APRS here while the VHF radio is out of service. |
 | `aprs_vhf` | 145.825 MHz | The same, VHF only. The usual frequency once the VHF radio is back. |
-| `sstv` | 145.800 MHz | Records the pass, then decodes the slow-scan TV picture to `sstv_image.png`. Use it during ARISS SSTV events (see ariss.org). |
+| `sstv` | 145.800 MHz | Records the pass, then decodes the slow-scan TV pictures to `sstv_<MHz>_*.png`. Use it during ARISS SSTV events (see ariss.org). |
 | `voice` | 145.800 MHz | Plays the audio and records it. |
 
-One RTL-SDR can only listen on one frequency at a time, so `aprs_both` splits each pass in half.
+Apart from `all`, each mode listens on one frequency at a time, so `aprs_both` splits each pass in half.
 Once you know which frequency the ISS is using, set that mode to hear the whole pass.
+
+### Listening to everything
+
+With `"mode": "all"`, `iss_monitor.py` takes in 960 kHz at once, enough for all the 70 cm channels together. About
+once a minute it spends a few seconds on 2 m (145.800, 145.825) or on the Russian service channel (143.625). When it
+hears something it stays until that's over. Doppler is corrected in software, so there are no retuning gaps.
+
+- `recording_<MHz>_<nn>.wav`: one file per transmission, instead of one of the whole pass.
+- `packets.csv`: packets from both packet channels.
+- `levels.csv`: how strong each channel was, every second it was listened to.
+- `summary.json` lists the `signals`. `origin` is `iss` when a signal drifted the way the ISS does, `local` when it
+  stayed put like something on the ground, and `unknown` when it was too short to tell.
+
+An RTL-SDR can't reach the ISS downlinks above about 1.7 GHz (Ham TV on 2395 MHz, the main data links).
 
 ## What a saved pass looks like
 
@@ -129,7 +144,7 @@ Once you know which frequency the ISS is using, set that mode to hear the whole 
 passes/ISS_20261208_2241Z_aprs.zip
   summary.json    pass times (UTC), max elevation, your location, packet counts, image names
   packets.csv     decoded packets (aprs mode)
-  sstv_image.png  decoded picture (sstv mode)
+  sstv_*.png      decoded pictures (sstv and all modes)
   recording_*.wav the raw audio of the pass in numbered pieces (a new one at each Doppler retune or radio restart)
 ```
 
@@ -143,6 +158,7 @@ that in mind before you share them.
 | `latitude`, `longitude`, `elevation_m` | Your location. Required. The tracker won't start at 0, 0. |
 | `operator` | Optional name or callsign written into each pass summary. |
 | `alert_minutes` | How early the beep warning goes off. |
+| `beeps` | Beep before a pass and for SSTV notices. Set to `false` if the Pi has no speaker. |
 | `min_elevation_deg` | Ignores passes lower than this. Low passes are mostly blocked by trees and hills. |
 | `tle_max_age_hours` | How often to refresh the orbit data when online. |
 | `radio.gain` | RTL-SDR gain. Turn it down if strong nearby transmitters swamp it. |
@@ -361,6 +377,7 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 | `iss` | The `iss` status command |
 | `sd-install/` | Headless installer: `setup.sh` (first boot), `stage2.sh` (online part), `wifi.txt.example` |
 | `assets/` | Splash images for a status screen |
+| `iss_monitor.py` | Mode `all`: listens to every ISS channel and records what it hears |
 | `waterfall_tap.py` | FM demodulation + live waterfall data during a pass |
 | `iss_web_export.py`, `iss-web.service` | Feeds the ISS web page (`/var/www/html/iss`) |
 | `screen/web/` | The ISS web page (Leaflet 1.9.4 and satellite.js 5.0.0 included in `lib/`) |

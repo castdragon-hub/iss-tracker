@@ -6,6 +6,7 @@
   "mode": "aprs_auto",
   "min_elevation_deg": 10,
   "alert_minutes": 5,
+  "beeps": true,
   "tle_max_age_hours": 24,
   "status_file": "/tmp/iss_status.json",
   "passes_dir": "passes",

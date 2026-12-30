@@ -7,7 +7,7 @@ import csv, glob, json, os, shutil, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = "/var/www/html/iss"
 WATERFALL = "/dev/shm/iss_waterfall.json"   # written by waterfall_tap.py during a pass
-MAX_PASSES, MAX_PACKETS = 12, 25            # how many the page lists
+MAX_PASSES, MAX_PACKETS, MAX_SIGNALS = 12, 25, 10    # how many the page lists
 
 
 def write(name, data):
@@ -51,7 +51,7 @@ def summaries(passes_dir):
 
 def export_history(found):
     """The page shows the latest passes and ISS packets plus the totals, so send only those."""
-    passes, packets = [], []
+    passes, packets, signals = [], [], []
     for path, _ in found:
         d = os.path.dirname(path)
         try:
@@ -66,6 +66,9 @@ def export_history(found):
             "via_iss": sm.get("packets_via_iss", 0),
             "images": len(sm.get("sstv_images") or []),
         })
+        # mode "all": transmissions heard, except those that turned out to come from the ground
+        signals += [{k: x.get(k) for k in ("time", "mhz", "seconds", "peak_db", "origin")}
+                    for x in sm.get("signals") or [] if x.get("origin") != "local"]
         try:
             with open(os.path.join(d, "packets.csv"), newline="") as f:
                 for r in csv.DictReader(f):
@@ -75,9 +78,11 @@ def export_history(found):
                             "iss_azimuth_deg", "iss_distance_km", "payload")})
         except Exception:
             pass
+    signals.sort(key=lambda x: x.get("time") or "", reverse=True)
     packets.sort(key=lambda p: p.get("utc_time") or "", reverse=True)
     write("history.json", {"passes": passes[:MAX_PASSES], "pass_count": len(passes),
-                           "packets": packets[:MAX_PACKETS], "packet_count": len(packets)})
+                           "packets": packets[:MAX_PACKETS], "packet_count": len(packets),
+                           "signals": signals[:MAX_SIGNALS], "signal_count": len(signals)})
 
 
 def export_tle():

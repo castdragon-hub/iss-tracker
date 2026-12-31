@@ -128,8 +128,9 @@ let homeMarker = null, follow = true;
 map.on('dragstart', () => follow = false);
 map.on('dblclick', () => follow = true);
 
-const fmtTime = d => d.toLocaleTimeString('en-US', { timeZone:'America/New_York', hour12:true, hour:'numeric', minute:'2-digit' });
-const fmtDay  = d => d.toLocaleDateString('en-US', { timeZone:'America/New_York', weekday:'short', month:'short', day:'numeric' });
+let tz;   // the Pi's time zone, from status.json; until then the browser's own
+const fmtTime = d => d.toLocaleTimeString('en-US', { timeZone:tz, hour12:true, hour:'numeric', minute:'2-digit' });
+const fmtDay  = d => d.toLocaleDateString('en-US', { timeZone:tz, weekday:'short', month:'short', day:'numeric' });
 const pad = n => String(n).padStart(2,'0');
 function fmtDur(s) {
   s = Math.max(0, Math.round(s));
@@ -176,7 +177,7 @@ function drawTrack() {
 
 function tick() {
   const now = new Date();
-  $('clock').textContent = now.toLocaleTimeString('en-US', { timeZone:'America/New_York', hour12:true, hour:'numeric', minute:'2-digit', second:'2-digit' });
+  $('clock').textContent = now.toLocaleTimeString('en-US', { timeZone:tz, hour12:true, hour:'numeric', minute:'2-digit', second:'2-digit' });
   if (satrec) {
     const p = subpoint(now);
     if (p) {
@@ -217,6 +218,7 @@ function tick() {
 async function loadStatus() {
   try {
     status = await (await fetch('status.json', {cache:'no-store'})).json();
+    tz = status.timezone || undefined;
   } catch (e) { return; }
   const s = status;
   const st = $('state');
@@ -261,7 +263,7 @@ async function loadHistory() {
     const to = (p.payload || '').match(/^:([^:]+?)\s*:/);
     const msg = (p.payload || '').replace(/^:[^:]+:/, '').replace(/<0x0a>|<0x0d>/g, '').trim();
     return `<div class="pkt"><div><span class="call">${esc(p.from_call)}</span>${to ? ' → ' + esc(to[1]) : ''}
-      <span class="meta" style="float:right">${fmtDay(d)} ${d.toLocaleTimeString('en-US', { timeZone:'America/New_York', hour12:true,hour:'numeric',minute:'2-digit',second:'2-digit'})}</span></div>
+      <span class="meta" style="float:right">${fmtDay(d)} ${d.toLocaleTimeString('en-US', { timeZone:tz, hour12:true,hour:'numeric',minute:'2-digit',second:'2-digit'})}</span></div>
       <div class="msg">${esc(msg)}</div>
       <div class="meta">${esc(p.frequency_mhz)} MHz · el ${esc(p.iss_elevation_deg)}° az ${esc(p.iss_azimuth_deg)}° · ${esc(p.iss_distance_km)} km</div></div>`;
   }).join('') : '<span class="muted">None yet — keep listening.</span>';

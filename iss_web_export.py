@@ -17,6 +17,12 @@ def write(name, data):
     os.replace(tmp, os.path.join(OUT, name))
 
 
+def timezone():
+    """The Pi's time zone name, e.g. America/New_York, so the page shows the Pi's local time."""
+    _, found, name = os.path.realpath("/etc/localtime").partition("zoneinfo/")
+    return name if found else None
+
+
 def load_config():
     try:
         with open(os.path.join(HERE, "config.json")) as f:
@@ -34,6 +40,7 @@ def export_status(path):
     lp = s.get("last_pass") or {}
     if isinstance(lp.get("recordings"), list):
         lp["recordings"] = len(lp["recordings"])
+    s["timezone"] = timezone()
     write("status.json", s)
 
 

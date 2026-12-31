@@ -9,14 +9,18 @@ A Raspberry Pi 5 + RTL-SDR station that listens to the International Space Stati
   [WDG Wars](https://wdgwars.pl) every 20 minutes or whenever you run `iss push`.
 - Advertises its status over Bluetooth LE as **WD-ISS**, so a [The Murder](https://github.com/castdragon-hub/the-murder)
   hub shows it as a gold ISS crow, and writes a JSON status file for a local screen.
+- Can listen to [every ISS channel an RTL-SDR can reach](#listening-to-everything) in one pass, and saves each
+  transmission as its own recording.
 
-Everything is receive only. No license is needed to listen.
+Everything is receive only. In the US, no license is needed to listen; check the rules where you live.
+
+**Latest version:** v1.1.0. See the [changelog](CHANGELOG.md) for what's new.
 
 ## Hardware
 
 - Raspberry Pi 5 running Raspberry Pi OS (Bookworm or Trixie, 64-bit)
 - RTL-SDR dongle (RTL2832U)
-- An antenna for 2 m (145 MHz). A dual-band 2 m / 70 cm antenna also covers 437.825 MHz.
+- An antenna for 2 m (145 MHz) and 70 cm (437 MHz), outdoors if you can. ISS signals are weak indoors.
   A simple 2 m vertical or V-dipole (about 50 cm per element) is much better than the dongle's stock whip.
 - Optional: a speaker (the beep and the SSTV/voice audio), internet access (orbit data, package install)
 
@@ -135,6 +139,13 @@ hears something it stays until that's over. Doppler is corrected in software, so
 - `levels.csv`: how strong each channel was, every second it was listened to.
 - `summary.json` lists the `signals`. `origin` is `iss` when a signal drifted the way the ISS does, `local` when it
   stayed put like something on the ground, and `unknown` when it was too short to tell.
+
+To turn it on, set `"mode": "all"` in `config.json`, then `sudo systemctl restart iss-tracker`.
+
+**What to expect:** the ISS often sends nothing, and its radios can be switched off for spacewalks. With a simple
+antenna the voice repeater can be mostly hiss. If several passes are silent, check the
+[ARISS status page](https://www.ariss.org/current-status-of-iss-stations.html) and
+[AMSAT's reports](https://www.amsat.org/status/) before blaming your station.
 
 An RTL-SDR can't reach the ISS downlinks above about 1.7 GHz (Ham TV on 2395 MHz, the main data links).
 
@@ -312,16 +323,16 @@ there mentions SSTV **and** a date from yesterday to 30 days ahead (e.g. "Decemb
 sets the SSTV bit in the beacon. The page's standing "we schedule SSTV events periodically" line has no date, so it
 doesn't trigger an alert. This is a text check, so treat the alert as a heads-up and read the announcement.
 
-For the event, set `mode` to `sstv`. Some events use 437.825 MHz instead of 145.800. When that happens, change the
-`sstv` frequency in `MODE_FREQS` near the top of `iss_tracker.py`.
+For the event, set `mode` to `sstv`. Some events use another frequency instead of 145.800. When that happens, use
+mode `all` if it's one of its six channels, or change the `sstv` frequency in `MODE_FREQS` near the top of `iss_tracker.py`.
 
 ## ISS web page and touchscreen
 
 The installer sets up a live page at `http://<pi>/iss/` that opens in any browser on your network: the ISS on a world
 map with its ground track and the area it can hear, the next pass (with a sky-path view while it's up), the last
 pass and the packets heard. `iss_web_export.py` (service `iss-web`) copies the tracker's status and pass history into
-`/var/www/html/iss` every few seconds; the page draws the ISS position itself from the orbit data. Map tiles come
-from Esri, so the browser needs internet access.
+`/var/www/html/iss` every few seconds; the page draws the ISS position itself from the orbit data. Times are
+shown in the Pi's time zone. Map tiles come from Esri, so the browser needs internet access.
 
 **Radio waterfall:** while a pass is being recorded, a live waterfall opens under the map. It shows the radio signal
 around the tuned frequency (24 kHz wide on 145 MHz, 48 kHz on 437 MHz), newest at the top. A grey line marks each
@@ -370,6 +381,7 @@ The tracker writes `/tmp/iss_status.json` every few seconds. It includes `state`
 
 | File | What it is |
 |---|---|
+| `CHANGELOG.md` | What changed in each version |
 | `install.sh` | One-line installer and updater |
 | `iss_tracker.py` | The tracker |
 | `config.example.json` | Settings template; copy to `config.json` (git ignores `config.json`) |
